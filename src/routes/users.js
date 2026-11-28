@@ -105,4 +105,41 @@ router.get('/', auth, async (req, res) => {
   }
 });
 
+// Sign-ins (admins): when and where each person signed in, which sessions are open, and signing one out.
+// See sessions.js.
+const sessions = require('../sessions');
+const { requireRole } = require('../middleware/roles');
+
+// GET /api/users/sign-ins - everyone's last seen, place and how many sessions are active now
+router.get('/sign-ins', auth, requireRole('admin'), async (req, res) => {
+  try {
+    res.json({ users: await sessions.summary(), activeMinutes: sessions.ACTIVE_MINUTES });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not load sign-ins' });
+  }
+});
+
+// GET /api/users/:id/sign-ins - one person's sessions, newest first
+router.get('/:id/sign-ins', auth, requireRole('admin'), async (req, res) => {
+  try {
+    res.json(await sessions.ofUser(req.params.id, { currentSid: req.sessionId, limit: req.query.limit }));
+  } catch (err) {
+    res.status(500).json({ error: 'Could not load sign-ins' });
+  }
+});
+
+// POST /api/users/:id/sign-ins/:sid/end - sign that session out (its token stops working)
+router.post('/:id/sign-ins/:sid/end', auth, requireRole('admin'), async (req, res) => {
+  try {
+    const target = await prisma.user.findUnique({ where: { id: req.params.id }, select: { role: true } });
+    if (target?.role === 'owner' && req.user.role !== 'owner') return res.status(403).json({ error: 'Only the owner can sign the owner out' });
+    const [s] = await prisma.$queryRawUnsafe(`SELECT id FROM "UserSession" WHERE id = $1 AND "userId" = $2`, req.params.sid, req.params.id);
+    if (!s) return res.status(404).json({ error: 'No such session' });
+    await sessions.end(s.id, req.user.name || 'an admin');
+    res.json(await sessions.ofUser(req.params.id, { currentSid: req.sessionId }));
+  } catch (err) {
+    res.status(500).json({ error: 'Could not sign that session out' });
+  }
+});
+
 module.exports = router;
