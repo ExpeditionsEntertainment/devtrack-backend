@@ -109,7 +109,10 @@ async function cleanup(prisma = getPrisma(), now = new Date(), by = 'daily') {
     rbxm = await prisma.$executeRawUnsafe(`UPDATE "ModelFile" SET rbxm = NULL WHERE ${RBXM_DONE}`, c.rbxm);
   }
   const freed = before.parts.find(p => p.key === 'discord').freeable + before.parts.find(p => p.key === 'fbx').freeable + before.parts.find(p => p.key === 'rbxm').freeable;
-  const result = { at: now, by, images: gone.length, fbx: num(fbx), rbxm: num(rbxm), freed };
+  // Sign-ins older than half a year (see sessions.js).
+  let signIns = 0;
+  try { signIns = num(await require('./sessions').cleanup(prisma, now)); } catch (err) { console.error('[Storage] Clearing old sign-ins failed:', err.message); }
+  const result = { at: now, by, images: gone.length, fbx: num(fbx), rbxm: num(rbxm), signIns, freed };
   await B.setMeta('storageCleanup', result, prisma);
   if (freed) console.log(`[Storage] Cleared ${gone.length} Discord image(s), ${result.fbx} Studio FBX(s), ${result.rbxm} .rbxm(s): ${(freed / 1048576).toFixed(1)} MB`);
   return result;

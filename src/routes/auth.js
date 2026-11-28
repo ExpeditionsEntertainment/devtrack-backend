@@ -3,6 +3,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { PrismaClient } = require('@prisma/client');
 const auth = require('../middleware/auth');
+const sessions = require('../sessions');
 const { requireRole } = require('../middleware/roles');
 
 const prisma = new PrismaClient();
@@ -196,8 +197,10 @@ router.post('/login', async (req, res) => {
     }
     clearLoginFailures(key);
 
+    // The sign-in is kept (when, where from, what device) for Admin's Sign-ins; its id goes in the token.
+    const sid = await sessions.start(req, user.id).catch(err => { console.error('[Sessions] Keeping a sign-in failed:', err.message); return undefined; });
     const token = jwt.sign(
-      { id: user.id, email: user.email, name: user.name, role: user.role },
+      { id: user.id, email: user.email, name: user.name, role: user.role, ...(sid ? { sid } : {}) },
       process.env.JWT_SECRET,
       { expiresIn: '7d' }
     );
@@ -244,8 +247,10 @@ router.post('/register', async (req, res) => {
     const pageAccess = defaultPageAccess(role);
     await prisma.$executeRawUnsafe(`UPDATE "User" SET "pageAccess" = $1 WHERE id = $2`, pageAccess, user.id);
 
+    // Only the very first account signs in here; an admin adding someone isn't that person signing in.
+    const sid = userCount === 0 ? await sessions.start(req, user.id).catch(err => { console.error('[Sessions] Keeping a sign-in failed:', err.message); return undefined; }) : undefined;
     const token = jwt.sign(
-      { id: user.id, email: user.email, name: user.name, role: user.role },
+      { id: user.id, email: user.email, name: user.name, role: user.role, ...(sid ? { sid } : {}) },
       process.env.JWT_SECRET,
       { expiresIn: '7d' }
     );
@@ -256,6 +261,16 @@ router.post('/register', async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ error: 'Registration failed' });
+  }
+});
+
+// POST /api/auth/logout: ends this session, so its token stops working.
+router.post('/logout', auth, async (req, res) => {
+  try {
+    await sessions.end(req.sessionId, req.user.name || 'themselves');
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not sign out' });
   }
 });
 

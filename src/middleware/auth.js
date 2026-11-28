@@ -1,17 +1,33 @@
 const jwt = require('jsonwebtoken');
+const sessions = require('../sessions');
 
-module.exports = function authMiddleware(req, res, next) {
+// A signed-in request: a valid token whose session hasn't been signed out. Each one is noted on the
+// session (when, and from which IP) for Admin's Sign-ins; see sessions.js.
+async function check(req, res, next, token) {
+  let decoded;
+  try {
+    decoded = jwt.verify(token, process.env.JWT_SECRET);
+  } catch (err) {
+    return res.status(401).json({ error: 'Invalid or expired token' });
+  }
+  const sid = sessions.sidOf(decoded, token);
+  try {
+    if (await sessions.isEnded(sid)) return res.status(401).json({ error: 'This session was signed out. Sign in again.' });
+  } catch { /* the database being down shouldn't sign everyone out */ }
+  req.user = decoded;
+  req.sessionId = sid;
+  sessions.touch(req, decoded, token).catch(() => {});
+  next();
+}
+
+function authMiddleware(req, res, next) {
   const header = req.headers['authorization'];
   if (!header) return res.status(401).json({ error: 'No token provided' });
 
   const token = header.split(' ')[1];
   if (!token) return res.status(401).json({ error: 'Malformed token' });
+  return check(req, res, next, token);
+}
 
-  try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    req.user = decoded;
-    next();
-  } catch (err) {
-    return res.status(401).json({ error: 'Invalid or expired token' });
-  }
-};
+module.exports = authMiddleware;
+module.exports.check = check;
