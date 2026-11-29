@@ -63,6 +63,9 @@ if (process.env.PROTECT_UPLOADS === 'true') {
   app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 }
 
+// Requests turned away (401/403/429) go in the owner's Access tab (see access-log.js).
+app.use('/api', require('./access-log').middleware);
+app.use('/api/access', require('./routes/access'));
 app.use('/api/auth', authRoutes);
 app.use('/api/reports', reportRoutes);
 app.use('/api/tasks', taskRoutes);

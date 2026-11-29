@@ -112,7 +112,10 @@ async function cleanup(prisma = getPrisma(), now = new Date(), by = 'daily') {
   // Sign-ins older than half a year (see sessions.js).
   let signIns = 0;
   try { signIns = num(await require('./sessions').cleanup(prisma, now)); } catch (err) { console.error('[Storage] Clearing old sign-ins failed:', err.message); }
-  const result = { at: now, by, images: gone.length, fbx: num(fbx), rbxm: num(rbxm), signIns, freed };
+  // Access events older than half a year too (see access-log.js).
+  let accessEvents = 0;
+  try { accessEvents = num(await require('./access-log').cleanup(prisma, now)); } catch (err) { console.error('[Storage] Clearing old access events failed:', err.message); }
+  const result = { at: now, by, images: gone.length, fbx: num(fbx), rbxm: num(rbxm), signIns, accessEvents, freed };
   await B.setMeta('storageCleanup', result, prisma);
   if (freed) console.log(`[Storage] Cleared ${gone.length} Discord image(s), ${result.fbx} Studio FBX(s), ${result.rbxm} .rbxm(s): ${(freed / 1048576).toFixed(1)} MB`);
   return result;
