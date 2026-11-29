@@ -13,6 +13,10 @@
 
 const { getPrisma, newId } = require('./assets/db');
 
+// What a dev does, ticked on the Developers tab. The Assets board lists the open devs with the skill a
+// task needs (a dev with none ticked still shows, so nobody drops out before they're tagged).
+const SKILLS = ['Mesh', 'Texture', 'Aura', 'Animations', 'VFX', 'SFX', 'Icons', 'Cosmetic'];
+
 class DevError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
@@ -29,6 +33,7 @@ async function ensureSchema(prisma = getPrisma()) {
     "updatedAt" TIMESTAMP NOT NULL DEFAULT now()
   )`);
   await prisma.$executeRawUnsafe(`ALTER TABLE "LinearDev" ADD COLUMN IF NOT EXISTS "away" BOOLEAN NOT NULL DEFAULT false`);
+  await prisma.$executeRawUnsafe(`ALTER TABLE "LinearDev" ADD COLUMN IF NOT EXISTS "skills" TEXT[] NOT NULL DEFAULT '{}'`);
   await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "LinearDevMeta" (
     "key" TEXT PRIMARY KEY,
     "value" JSONB NOT NULL,
@@ -74,6 +79,13 @@ function clean(body, partial) {
   if (!partial || 'discordUserId' in body) out.discordUserId = snowflake(body.discordUserId);
   if (!partial || 'channelId' in body) out.channelId = snowflake(body.channelId);
   if ('away' in body) out.away = body.away === true;
+  if ('skills' in body) {
+    if (!Array.isArray(body.skills)) throw new DevError(400, 'skills must be a list');
+    const want = new Set(body.skills.map(s => String(s).trim().toLowerCase()).filter(Boolean));
+    const unknown = [...want].filter(s => !SKILLS.some(k => k.toLowerCase() === s));
+    if (unknown.length) throw new DevError(400, `Unknown skill: ${unknown.join(', ')}`);
+    out.skills = SKILLS.filter(k => want.has(k.toLowerCase()));
+  }
   return out;
 }
 
@@ -88,7 +100,7 @@ async function setMeta(prisma, key, value) {
 
 async function list(prisma = getPrisma()) {
   await ensureSchema(prisma);
-  return prisma.$queryRawUnsafe(`SELECT id, name, "discordUserId", "channelId", "away", "createdAt", "updatedAt" FROM "LinearDev" ORDER BY lower(name)`);
+  return prisma.$queryRawUnsafe(`SELECT id, name, "discordUserId", "channelId", "away", "skills", "createdAt", "updatedAt" FROM "LinearDev" ORDER BY lower(name)`);
 }
 
 async function overview(prisma = getPrisma()) {
@@ -97,6 +109,7 @@ async function overview(prisma = getPrisma()) {
   const status = await meta(prisma, 'status');
   return {
     devs,
+    skills: SKILLS,
     channels: channels?.value || [],
     channelsAt: channels?.at || null,
     status: status?.value || {},
@@ -118,7 +131,7 @@ async function create(body, prisma = getPrisma()) {
     if (taken) throw new DevError(409, `That Discord account is already ${taken.name}'s`);
   }
   const id = newId();
-  await prisma.$executeRawUnsafe(`INSERT INTO "LinearDev" (id, name, "discordUserId", "channelId", "away") VALUES ($1, $2, $3, $4, $5)`, id, d.name, d.discordUserId, d.channelId, d.away === true);
+  await prisma.$executeRawUnsafe(`INSERT INTO "LinearDev" (id, name, "discordUserId", "channelId", "away", "skills") VALUES ($1, $2, $3, $4, $5, $6)`, id, d.name, d.discordUserId, d.channelId, d.away === true, d.skills || []);
   return (await list(prisma)).find(x => x.id === id);
 }
 
@@ -173,4 +186,4 @@ async function setStatus(status, prisma = getPrisma()) {
   await setMeta(prisma, 'status', status);
 }
 
-module.exports = { ensureSchema, list, overview, create, update, remove, forDiscord, setChannels, setStatus, DevError };
+module.exports = { SKILLS, ensureSchema, list, overview, create, update, remove, forDiscord, setChannels, setStatus, DevError };
