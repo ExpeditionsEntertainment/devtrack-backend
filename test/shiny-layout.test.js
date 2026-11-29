@@ -73,5 +73,5 @@ test('missing pieces are added as untasked; misc cards and new units are left al
   // A new unit starts in the new layout.
   const fresh = await B.createCard({ name: 'Ichigo' }, 'Alex', prisma);
   const rows = await layout(prisma, fresh.id);
-  assert.deepEqual(rows.slice(0, 5), ['Animations [untasked]', 'Mesh [untasked]', '  Texture [untasked]', 'Shiny Mesh [untasked]', '  Shiny Texture [untasked]']);
+  assert.deepEqual(rows.slice(0, 7), ['Animations [untasked]', 'Mesh [untasked]', '  Texture [untasked]', '  Aura [untasked]', 'Shiny Mesh [untasked]', '  Shiny Texture [untasked]', '  Shiny Aura [untasked]']);
 });

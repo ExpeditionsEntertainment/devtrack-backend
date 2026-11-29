@@ -37,7 +37,7 @@ const PREFIX = 'ASS';
 
 // A new unit starts with these, in this order; the order is also how every card's tasks are sorted.
 const UNIT_TEMPLATE = [
-  { name: 'Animations' }, { name: 'Mesh', subtasks: ['Texture'] }, { name: 'Shiny Mesh', subtasks: ['Shiny Texture'] }, { name: 'Aura' },
+  { name: 'Animations' }, { name: 'Mesh', subtasks: ['Texture', 'Aura'] }, { name: 'Shiny Mesh', subtasks: ['Shiny Texture', 'Shiny Aura'] },
   { name: 'Icons', subtasks: ['Equipment', 'Evo Item'] }, { name: 'VFX' }, { name: 'Cosmetic' },
 ];
 const ORDER = [/anim/, /mesh|model/, /texture/, /aura/, /icon/, /vfx|effect/, /cosmetic|skin/];
@@ -156,6 +156,8 @@ function start(prisma = getPrisma()) {
     .then(r => { if (r) console.log(`[Board] Copied from Linear: ${r.cards} cards, ${r.tasks} tasks, ${r.updates} updates`); })
     .then(() => require('./shiny-layout').convertOnce(prisma))
     .then(r => { if (r) console.log(`[Board] Shinies moved to Shiny Mesh › Shiny Texture on ${r.cards} cards (${r.moved} moved, ${r.added} added)`); })
+    .then(() => require('./aura-layout').convertOnce(prisma))
+    .then(r => { if (r) console.log(`[Board] Aura moved under Mesh (and Shiny Aura under Shiny Mesh) on ${r.cards} cards (${r.moved} moved, ${r.added} added)`); })
     .catch(err => console.error('[Board] Starting up failed:', err.message));
   return importing;
 }
