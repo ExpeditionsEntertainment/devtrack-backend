@@ -17,6 +17,7 @@ const { getPrisma } = require('./assets/db');
 
 const ACTIVE_MINUTES = 15;         // used in the last 15 minutes: "active now"
 const TOUCH_EVERY = 60 * 1000;     // write "last used" at most once a minute per session
+const VISIT_GAP = 30 * 60 * 1000;  // back after 30 quiet minutes: a new visit, in the owner's Access tab
 const TOKEN_DAYS = 7;              // how long a token lasts (auth.js signs them for 7d)
 const KEEP_DAYS = 180;             // sign-ins older than this are cleared
 
@@ -133,15 +134,20 @@ async function touch(req, decoded, token, prisma = getPrisma()) {
     await ensureSchema(prisma);
     const ip = ipOf(req);
     const ua = String(req.headers?.['user-agent'] || '').slice(0, 400) || null;
-    const changed = await prisma.$executeRawUnsafe(`UPDATE "UserSession" SET "lastSeenAt" = now(), requests = requests + 1,
-      "lastIp" = $2, "lastPlace" = CASE WHEN "lastIp" IS DISTINCT FROM $2 THEN NULL ELSE "lastPlace" END WHERE id = $1`, sid, ip);
-    if (!Number(changed)) {
+    const updated = await prisma.$queryRawUnsafe(`WITH old AS (SELECT "lastSeenAt" FROM "UserSession" WHERE id = $1)
+      UPDATE "UserSession" SET "lastSeenAt" = now(), requests = requests + 1,
+      "lastIp" = $2, "lastPlace" = CASE WHEN "lastIp" IS DISTINCT FROM $2 THEN NULL ELSE "lastPlace" END WHERE id = $1
+      RETURNING (SELECT "lastSeenAt" FROM old) AS prev`, sid, ip);
+    const visit = detail => require('./access-log').record(req, { kind: 'visit', userId: decoded.id, detail }, prisma);
+    if (!updated.length) {
+      await visit('Already signed in when first seen');
       // An older token (or one from before this was kept): start tracking it now.
       const where = await place(ip);
       await prisma.$executeRawUnsafe(`INSERT INTO "UserSession" (id, "userId", "signedIn", "createdAt", "expiresAt", ip, "lastIp", place, "lastPlace", timezone, "userAgent", device, requests)
         VALUES ($1, $2, false, now(), $3, $4, $4, $5, $5, $6, $7, $8, 1) ON CONFLICT (id) DO NOTHING`,
       sid, decoded.id, decoded.exp ? new Date(decoded.exp * 1000) : null, ip, where.place, where.timezone, ua, device(ua));
     } else {
+      if (updated[0].prev && now - new Date(updated[0].prev) > VISIT_GAP) await visit(null);
       const [row] = await prisma.$queryRawUnsafe(`SELECT "lastPlace", "lastIp" FROM "UserSession" WHERE id = $1`, sid);
       if (row && !row.lastPlace && row.lastIp) {
         const where = await place(row.lastIp);

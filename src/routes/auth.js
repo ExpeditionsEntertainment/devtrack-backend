@@ -4,6 +4,7 @@ const jwt = require('jsonwebtoken');
 const { PrismaClient } = require('@prisma/client');
 const auth = require('../middleware/auth');
 const sessions = require('../sessions');
+const access = require('../access-log');
 const { requireRole } = require('../middleware/roles');
 
 const prisma = new PrismaClient();
@@ -178,7 +179,10 @@ router.post('/login', async (req, res) => {
     return res.status(400).json({ error: 'Email and password required' });
 
   const key = loginKey(req, email);
+  // Every attempt goes in the owner's Access tab (never the password).
+  const note = (kind, userId, detail) => { res.locals.accessNoted = true; access.record(req, { kind, userId, attempt: String(email), detail }); };
   if (isRateLimited(key)) {
+    note('rate_limited', null, 'Too many sign-in tries');
     return res.status(429).json({ error: 'Too many login attempts. Try again later.' });
   }
 
@@ -187,15 +191,18 @@ router.post('/login', async (req, res) => {
     const user = await prisma.user.findUnique({ where: { email } });
     if (!user) {
       recordLoginFailure(key);
+      note('signin_failed', null, 'No account with that email');
       return res.status(401).json({ error: 'Invalid credentials' });
     }
 
     const valid = await bcrypt.compare(password, user.password);
     if (!valid) {
       recordLoginFailure(key);
+      note('signin_failed', user.id, 'Wrong password');
       return res.status(401).json({ error: 'Invalid credentials' });
     }
     clearLoginFailures(key);
+    note('signin', user.id, null);
 
     // The sign-in is kept (when, where from, what device) for Admin's Sign-ins; its id goes in the token.
     const sid = await sessions.start(req, user.id).catch(err => { console.error('[Sessions] Keeping a sign-in failed:', err.message); return undefined; });
@@ -248,6 +255,7 @@ router.post('/register', async (req, res) => {
     await prisma.$executeRawUnsafe(`UPDATE "User" SET "pageAccess" = $1 WHERE id = $2`, pageAccess, user.id);
 
     // Only the very first account signs in here; an admin adding someone isn't that person signing in.
+    if (userCount === 0) access.record(req, { kind: 'signin', userId: user.id, attempt: email, detail: 'Created the first account' });
     const sid = userCount === 0 ? await sessions.start(req, user.id).catch(err => { console.error('[Sessions] Keeping a sign-in failed:', err.message); return undefined; }) : undefined;
     const token = jwt.sign(
       { id: user.id, email: user.email, name: user.name, role: user.role, ...(sid ? { sid } : {}) },
@@ -268,6 +276,7 @@ router.post('/register', async (req, res) => {
 router.post('/logout', auth, async (req, res) => {
   try {
     await sessions.end(req.sessionId, req.user.name || 'themselves');
+    access.record(req, { kind: 'signout', userId: req.user.id });
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: 'Could not sign out' });
