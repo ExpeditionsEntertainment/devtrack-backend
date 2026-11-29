@@ -263,7 +263,7 @@ async function addActivity(issueId, kind, { text, url, by, at } = {}, prisma = g
 
 async function roster(prisma = getPrisma()) {
   const list = (await devs.list(prisma)).map(d => ({
-    id: d.id, name: d.name, discordUserId: d.discordUserId || null, channelId: d.channelId || null, away: !!d.away,
+    id: d.id, name: d.name, discordUserId: d.discordUserId || null, channelId: d.channelId || null, away: !!d.away, skills: d.skills || [],
   }));
   const byName = new Map(list.map(d => [d.name.toLowerCase(), d]));
   const byId = new Map(list.map(d => [d.id, d]));
@@ -365,7 +365,7 @@ async function board(prisma = getPrisma(), now = new Date()) {
   const [inbox] = await prisma.$queryRawUnsafe(`SELECT count(*)::int AS n FROM "BoardSuggestion" WHERE status = 'open'`);
   return {
     cards, updates: updates.map(u => ({ id: u.id, name: u.name, cards: cards.filter(c => c.update?.id === u.id).length })),
-    devs: devsOut, settings: set, template: UNIT_TEMPLATE,
+    devs: devsOut, skills: devs.SKILLS, settings: set, template: UNIT_TEMPLATE,
     counts: countOf(everything),
     inbox: { open: inbox.n, triage: await getMeta('triage', prisma) },
     imported: await getMeta('linearImport', prisma),

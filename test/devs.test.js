@@ -47,6 +47,17 @@ test('devs are added, changed and removed; links and bad input are handled', asy
   const cleared = await devs.update(ruku.id, { channelId: '' }, prisma);
   assert.equal(cleared.channelId, null);
 
+  // Skills: ticked on the Developers tab, kept in the list's order, unknown ones refused.
+  assert.deepEqual(ruku.skills, [], 'none to start with');
+  const skilled = await devs.update(ruku.id, { skills: ['texture', 'Mesh', 'Texture'] }, prisma);
+  assert.deepEqual(skilled.skills, ['Mesh', 'Texture']);
+  assert.equal(skilled.channelId, null, 'skills alone leave the rest');
+  await assert.rejects(devs.update(ruku.id, { skills: ['Cooking'] }, prisma), /Unknown skill: cooking/);
+  await assert.rejects(devs.update(ruku.id, { skills: 'Mesh' }, prisma), /must be a list/);
+  assert.deepEqual((await devs.create({ name: 'Ray', skills: ['VFX'] }, prisma)).skills, ['VFX']);
+  assert.deepEqual((await devs.overview(prisma)).skills, devs.SKILLS);
+  await devs.remove((await devs.list(prisma)).find(d => d.name === 'Ray').id, prisma);
+
   await devs.setChannels([{ id: '444444444444444444', name: 'ruku', type: 'forum', parentId: '1', parentName: 'Modelers' }], prisma);
   await devs.setStatus({ [ruku.id]: { dot: 'busy', tasks: [{ identifier: 'ASS-73', title: 'Texture - Ruku' }] } }, prisma);
   const all = await devs.overview(prisma);
