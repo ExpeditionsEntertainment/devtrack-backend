@@ -368,7 +368,7 @@ async function board(prisma = getPrisma(), now = new Date()) {
   const [inbox] = await prisma.$queryRawUnsafe(`SELECT count(*)::int AS n FROM "BoardSuggestion" WHERE status = 'open'`);
   return {
     cards, updates: updates.map(u => ({ id: u.id, name: u.name, cards: cards.filter(c => c.update?.id === u.id).length })),
-    devs: devsOut, skills: devs.SKILLS, settings: set, template: UNIT_TEMPLATE,
+    devs: devsOut, skills: await devs.skills(prisma), settings: set, template: UNIT_TEMPLATE,
     counts: countOf(everything),
     inbox: { open: inbox.n, triage: await getMeta('triage', prisma) },
     imported: await getMeta('linearImport', prisma),
