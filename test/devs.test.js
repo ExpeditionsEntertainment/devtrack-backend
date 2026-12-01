@@ -69,3 +69,26 @@ test('devs are added, changed and removed; links and bad input are handled', asy
   await devs.remove(ruku.id, prisma);
   assert.equal((await devs.list(prisma)).length, 0);
 });
+
+test('the jobs list can be changed: added ones can be ticked, a removed one comes off every dev', async () => {
+  const prisma = await createDb(false);
+  assert.deepEqual(await devs.skills(prisma), devs.SKILLS, 'the usual list to start with');
+  const kai = await devs.create({ name: 'Kai', skills: ['Mesh', 'VFX'] }, prisma);
+  await assert.rejects(devs.update(kai.id, { skills: ['Rigging'] }, prisma), /Unknown skill: rigging/);
+
+  const list = await devs.setSkills([...devs.SKILLS, '  Rigging ', 'UI Art'], prisma);
+  assert.deepEqual(list.slice(-2), ['Rigging', 'UI Art'], 'tidied, in the order given');
+  assert.deepEqual((await devs.overview(prisma)).skills, list);
+  assert.deepEqual((await devs.update(kai.id, { skills: ['rigging', 'VFX', 'Mesh'] }, prisma)).skills, ['Mesh', 'VFX', 'Rigging'], 'in the list\'s order');
+
+  await assert.rejects(devs.setSkills(['Mesh', 'mesh'], prisma), /on the list twice/);
+  await assert.rejects(devs.setSkills(['x'.repeat(41)], prisma), /too long/);
+  await assert.rejects(devs.setSkills(['<b>'], prisma), /letters, numbers/);
+  await assert.rejects(devs.setSkills('Mesh', prisma), /must be a list/);
+  assert.deepEqual(await devs.skills(prisma), list, 'a refused list changes nothing');
+
+  // Taking jobs off: they come off the devs who had them; the rest stay ticked.
+  await devs.setSkills(list.filter(s => !['VFX', 'Rigging'].includes(s)), prisma);
+  assert.deepEqual((await devs.list(prisma)).find(d => d.id === kai.id).skills, ['Mesh']);
+  await assert.rejects(devs.update(kai.id, { skills: ['VFX'] }, prisma), /Unknown skill/);
+});

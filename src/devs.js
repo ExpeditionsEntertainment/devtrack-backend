@@ -13,9 +13,11 @@
 
 const { getPrisma, newId } = require('./assets/db');
 
-// What a dev does, ticked on the Developers tab. The Assets board lists the open devs with the skill a
+// What a dev does ("jobs"), ticked on the Developers tab. The Assets board lists the open devs with the skill a
 // task needs (a dev with none ticked still shows, so nobody drops out before they're tagged).
+// These are the ones to start with; the list can be changed in the Assets settings (LinearDevMeta "skills").
 const SKILLS = ['Concept Art', 'Mesh', 'Texture', 'Aura', 'Animations', 'VFX', 'SFX', 'Icons', 'Cosmetic', 'Enemy Models'];
+const MAX_SKILLS = 40;
 
 class DevError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -68,7 +70,8 @@ const snowflake = v => {
   return id;
 };
 
-function clean(body, partial) {
+// known: the jobs there are now (skills()).
+function clean(body, partial, known = SKILLS) {
   const out = {};
   if (!partial || 'name' in body) {
     const name = String(body.name ?? '').trim().replace(/\s+/g, ' ');
@@ -82,10 +85,37 @@ function clean(body, partial) {
   if ('skills' in body) {
     if (!Array.isArray(body.skills)) throw new DevError(400, 'skills must be a list');
     const want = new Set(body.skills.map(s => String(s).trim().toLowerCase()).filter(Boolean));
-    const unknown = [...want].filter(s => !SKILLS.some(k => k.toLowerCase() === s));
+    const unknown = [...want].filter(s => !known.some(k => k.toLowerCase() === s));
     if (unknown.length) throw new DevError(400, `Unknown skill: ${unknown.join(', ')}`);
-    out.skills = SKILLS.filter(k => want.has(k.toLowerCase()));
+    out.skills = known.filter(k => want.has(k.toLowerCase()));
   }
+  return out;
+}
+
+// The jobs a dev can be ticked for: the list saved in the settings, or the ones to start with.
+async function skills(prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const saved = await meta(prisma, 'skills');
+  return Array.isArray(saved?.value) ? saved.value : [...SKILLS];
+}
+
+// A new list of jobs (in the order given). A job taken off comes off every dev who had it ticked.
+async function setSkills(list, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  if (!Array.isArray(list)) throw new DevError(400, 'skills must be a list');
+  const out = [];
+  for (const raw of list) {
+    const s = String(raw ?? '').replace(/\s+/g, ' ').trim();
+    if (!s) continue;
+    if (s.length > 40) throw new DevError(400, `"${s.slice(0, 40)}…" is too long for a job (40 characters at most)`);
+    if (!/^[\p{L}\p{N} &'+./-]+$/u.test(s)) throw new DevError(400, `"${s}": letters, numbers, spaces and & ' + . / - only`);
+    if (out.some(k => k.toLowerCase() === s.toLowerCase())) throw new DevError(400, `${s} is on the list twice`);
+    out.push(s);
+  }
+  if (out.length > MAX_SKILLS) throw new DevError(400, `That's more than ${MAX_SKILLS} jobs`);
+  await setMeta(prisma, 'skills', out);
+  await prisma.$executeRawUnsafe(`UPDATE "LinearDev" SET skills = ARRAY(SELECT s FROM unnest(skills) s WHERE lower(s) = ANY($1::text[])), "updatedAt" = now()
+    WHERE EXISTS (SELECT 1 FROM unnest(skills) s WHERE NOT (lower(s) = ANY($1::text[])))`, out.map(s => s.toLowerCase()));
   return out;
 }
 
@@ -109,7 +139,7 @@ async function overview(prisma = getPrisma()) {
   const status = await meta(prisma, 'status');
   return {
     devs,
-    skills: SKILLS,
+    skills: await skills(prisma),
     channels: channels?.value || [],
     channelsAt: channels?.at || null,
     status: status?.value || {},
@@ -124,7 +154,7 @@ async function sameName(prisma, name, exceptId) {
 
 async function create(body, prisma = getPrisma()) {
   await ensureSchema(prisma);
-  const d = clean(body || {}, false);
+  const d = clean(body || {}, false, await skills(prisma));
   await sameName(prisma, d.name);
   if (d.discordUserId) {
     const [taken] = await prisma.$queryRawUnsafe(`SELECT name FROM "LinearDev" WHERE "discordUserId" = $1`, d.discordUserId);
@@ -153,7 +183,7 @@ async function forDiscord(discordUserId, name, prisma = getPrisma()) {
 
 async function update(id, body, prisma = getPrisma()) {
   await ensureSchema(prisma);
-  const d = clean(body || {}, true);
+  const d = clean(body || {}, true, 'skills' in (body || {}) ? await skills(prisma) : undefined);
   const [old] = await prisma.$queryRawUnsafe(`SELECT id FROM "LinearDev" WHERE id = $1`, id);
   if (!old) throw new DevError(404, 'No such dev');
   if (d.name) await sameName(prisma, d.name, id);
@@ -186,4 +216,4 @@ async function setStatus(status, prisma = getPrisma()) {
   await setMeta(prisma, 'status', status);
 }
 
-module.exports = { SKILLS, ensureSchema, list, overview, create, update, remove, forDiscord, setChannels, setStatus, DevError };
+module.exports = { SKILLS, skills, setSkills, ensureSchema, list, overview, create, update, remove, forDiscord, setChannels, setStatus, DevError };

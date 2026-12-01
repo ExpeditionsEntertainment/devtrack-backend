@@ -25,6 +25,8 @@ function pageRouter() {
   // Admins, and anyone with the Assets box ticked on their account (Admin > Page Access).
   router.use(auth, requirePageAccess('assets'));
   router.get('/', wrap(async (req, res) => res.json(await devs.overview())));
+  // The jobs devs can be ticked for (Assets settings): the whole list, in order.
+  router.put('/skills', wrap(async (req, res) => res.json({ skills: await devs.setSkills(req.body?.skills) })));
   router.post('/', wrap(async (req, res) => { const d = await devs.create(req.body); nudgeBot(); res.status(201).json(d); }));
   router.patch('/:id', wrap(async (req, res) => { const d = await devs.update(req.params.id, req.body); nudgeBot(); res.json(d); }));
   router.delete('/:id', wrap(async (req, res) => { await devs.remove(req.params.id); nudgeBot(); res.json({ ok: true }); }));
