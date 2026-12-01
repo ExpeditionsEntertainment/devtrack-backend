@@ -15,7 +15,7 @@ const { getPrisma, newId } = require('./assets/db');
 
 // What a dev does, ticked on the Developers tab. The Assets board lists the open devs with the skill a
 // task needs (a dev with none ticked still shows, so nobody drops out before they're tagged).
-const SKILLS = ['Mesh', 'Texture', 'Aura', 'Animations', 'VFX', 'SFX', 'Icons', 'Cosmetic'];
+const SKILLS = ['Concept Art', 'Mesh', 'Texture', 'Aura', 'Animations', 'VFX', 'SFX', 'Icons', 'Cosmetic'];
 
 class DevError extends Error {
   constructor(status, message) { super(message); this.status = status; }
