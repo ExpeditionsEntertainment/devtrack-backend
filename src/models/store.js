@@ -107,6 +107,17 @@ async function ensureSchema(prisma = getPrisma()) {
     "updatedAt" TIMESTAMP NOT NULL DEFAULT now()
   )`);
   await prisma.$executeRawUnsafe(`ALTER TABLE "ModelAccessory" ADD COLUMN IF NOT EXISTS "doubleSided" BOOLEAN NOT NULL DEFAULT false`);
+  await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "ModelTexture" (
+    "id" TEXT PRIMARY KEY,
+    "modelId" TEXT NOT NULL,
+    "part" TEXT NOT NULL,
+    "fileName" TEXT,
+    "mime" TEXT NOT NULL,
+    "data" BYTEA NOT NULL,
+    "by" TEXT,
+    "createdAt" TIMESTAMP NOT NULL DEFAULT now()
+  )`);
+  await prisma.$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "ModelTexture_part" ON "ModelTexture" ("modelId", "part")`);
   for (const col of ['"rigs" JSONB NOT NULL DEFAULT \'{}\'::jsonb', '"editedBlend" BYTEA', '"editedGlb" BYTEA', '"editedInfo" JSONB',
     '"editedStatus" TEXT', '"editedError" TEXT', '"editedAt" TIMESTAMP', '"editedBy" TEXT',
     '"labels" JSONB NOT NULL DEFAULT \'{}\'::jsonb', '"doubleSided" JSONB NOT NULL DEFAULT \'[]\'::jsonb', '"kind" TEXT NOT NULL DEFAULT \'unit\'', '"format" TEXT NOT NULL DEFAULT \'blend\'',
@@ -249,6 +260,7 @@ function startConvert(id, prisma = getPrisma(), inspect = blender.inspect) {
         // Opened again because a part was split or joined back: what was named stays named.
         names = carryOver({ assignments: json(row.assignments) || {}, labels: json(row.labels) || {}, doubleSided: json(row.doubleSided) || [], rigs: json(row.rigs) || {} },
           parts.map(p => p.name), got.splits || {});
+        await carryTextures(prisma, id, parts.map(p => p.name), got.splits || {});
       } else {
         const assignments = {};
         // Parts already named right: "Head", "Right Arm", or the house style "ArmRight".
@@ -358,6 +370,7 @@ async function get(id, prisma = getPrisma(), inspect) {
     doubleSided: json(row.doubleSided) || [], rigs: json(row.rigs) || {}, splits: json(row.splits) || [],
     categories: { primary: PRIMARY, secondary: SECONDARY, meshNames: MESH_NAME, spots: SPOTS },
     accessories: await accessoriesOf(id, prisma), attachedTo: await attachedTo(id, prisma),
+    textures: await texturesOf(id, prisma),
   };
   model.configHash = configHash(model, model.accessories);
   const info = json(row.editedInfo);
@@ -609,11 +622,13 @@ async function buildExport(id, prisma, options = {}) {
       throw new ModelError(409, 'Names, bending parts or accessories changed since the rigged .blend was downloaded. Download it again and redo the edits, or remove the edited .blend to use the automatic rig.');
     }
     data = (await file(id, 'editedBlend', prisma)).data;
-    blenderPlan = { splits: [], rename: {}, drop: [], ...settings, accessories: [], rigs: [] }; // its parts are split already
+    // Its parts are split and named already, so a texture goes on the part by its final name.
+    const textures = await textureExport(id, prisma, n => inFile[n] || steps.rename[n] || n);
+    blenderPlan = { splits: [], rename: {}, drop: [], ...settings, accessories: [], rigs: [], textures };
     rigged = (model.edited.info?.skinned || []).map(mesh => ({ mesh }));
   } else {
     data = (await file(id, 'blend', prisma)).data;
-    blenderPlan = { splits: model.splits, ...steps, ...settings, accessories: forBlender, rigs };
+    blenderPlan = { splits: model.splits, ...steps, ...settings, accessories: forBlender, rigs, textures: await textureExport(id, prisma) };
     rigged = rigs.map(r => ({ mesh: r.mesh, bones: r.names }));
   }
   return { model, steps, data, blenderPlan, forStudio, rigged, inFile };
@@ -785,8 +800,87 @@ async function rbxmFile(id, prisma = getPrisma()) {
   return { name: `${row.unit}.rbxm`, data: Buffer.from(row.rbxm) };
 }
 
+// ── textures uploaded for parts ──
+// For a .blend that came without its textures (they weren't packed into it): an image uploaded on the page for a
+// part, shown on it in the viewer and, at export, given to it as its colour (textures.py), packed into the file so
+// the FBX carries it to Studio. One per part; a new one replaces it.
+
+// The page shrinks a texture to 1024 px (the most Roblox uses) before it sends it, so this is room to spare;
+// the database's disk is small (it filled up once, 2026-11-27).
+const TEXTURE_MAX = 8 * 1024 * 1024;
+const textureMime = buf => {
+  const head = buf.subarray(0, 4).toString('hex');
+  return head === '89504e47' ? 'image/png' : head.startsWith('ffd8ff') ? 'image/jpeg' : null;
+};
+
+async function texturesOf(modelId, prisma) {
+  const rows = await prisma.$queryRawUnsafe(`SELECT id, part, "fileName", mime, octet_length(data)::int AS size, by, "createdAt"
+    FROM "ModelTexture" WHERE "modelId" = $1 ORDER BY part`, modelId);
+  return rows.map(r => ({ id: r.id, part: r.part, fileName: r.fileName, mime: r.mime, size: r.size, by: r.by, at: r.createdAt }));
+}
+
+async function setTexture(modelId, part, data, { fileName, by } = {}, prisma = getPrisma()) {
+  const model = await get(modelId, prisma);
+  if (model.status !== 'ready') throw new ModelError(409, 'The model is not ready yet');
+  if (!model.parts.some(p => p.name === part)) throw new ModelError(400, `No part called "${part}"`);
+  if (!Buffer.isBuffer(data) || !data.length) throw new ModelError(400, 'No image');
+  if (data.length > TEXTURE_MAX) throw new ModelError(413, 'That texture is over 8 MB');
+  const mime = textureMime(data);
+  if (!mime) throw new ModelError(400, 'A texture must be a PNG or JPEG');
+  await prisma.$executeRawUnsafe(`DELETE FROM "ModelTexture" WHERE "modelId" = $1 AND part = $2`, modelId, part);
+  await prisma.$executeRawUnsafe(`INSERT INTO "ModelTexture" (id, "modelId", part, "fileName", mime, data, by) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    newId(), modelId, part, String(fileName || '').replace(/[\\/]/g, '_').slice(0, 120) || null, mime, data, by || null);
+  return texturesOf(modelId, prisma);
+}
+
+async function texture(modelId, textureId, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const [row] = await prisma.$queryRawUnsafe(`SELECT "fileName", mime, data FROM "ModelTexture" WHERE id = $1 AND "modelId" = $2`, textureId, modelId);
+  if (!row) throw new ModelError(404, 'No such texture');
+  return { name: row.fileName, mime: row.mime, data: Buffer.from(row.data) };
+}
+
+async function removeTexture(modelId, textureId, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  await prisma.$executeRawUnsafe(`DELETE FROM "ModelTexture" WHERE id = $1 AND "modelId" = $2`, textureId, modelId);
+  return texturesOf(modelId, prisma);
+}
+
+// After a split or join: a part cut into sides gives each side its texture; a side's texture goes back to the
+// part when it's joined back (if the part has none); a texture whose part is gone is dropped.
+async function carryTextures(prisma, modelId, names, made) {
+  const has = new Set(names);
+  const rows = await prisma.$queryRawUnsafe(`SELECT id, part FROM "ModelTexture" WHERE "modelId" = $1 ORDER BY part`, modelId);
+  const taken = new Set(rows.filter(r => has.has(r.part)).map(r => r.part));
+  for (const r of rows) {
+    if (has.has(r.part)) continue;
+    const sides = (made[r.part] || []).filter(p => has.has(p) && !taken.has(p));
+    for (const p of sides) {
+      await prisma.$executeRawUnsafe(`INSERT INTO "ModelTexture" (id, "modelId", part, "fileName", mime, data, by)
+        SELECT $1, "modelId", $2, "fileName", mime, data, by FROM "ModelTexture" WHERE id = $3`, newId(), p, r.id);
+      taken.add(p);
+    }
+    const whole = r.part.match(/^(.*) \d+$/)?.[1];
+    if (!sides.length && whole && has.has(whole) && !taken.has(whole)) {
+      await prisma.$executeRawUnsafe(`UPDATE "ModelTexture" SET part = $2 WHERE id = $1`, r.id, whole);
+      taken.add(whole);
+    } else {
+      await prisma.$executeRawUnsafe(`DELETE FROM "ModelTexture" WHERE id = $1`, r.id);
+    }
+  }
+}
+
+// What Blender needs to put the textures on: each image as data, and the part by the name it has in the file
+// Blender opens (an edited .blend already has the final names).
+async function textureExport(modelId, prisma, nameOf = n => n) {
+  const rows = await prisma.$queryRawUnsafe(`SELECT part, "fileName", mime, data FROM "ModelTexture" WHERE "modelId" = $1 ORDER BY part`, modelId);
+  return rows.map(r => ({ part: nameOf(r.part), name: r.fileName || `${r.part}.${r.mime === 'image/png' ? 'png' : 'jpg'}`,
+    format: r.mime === 'image/png' ? 'png' : 'jpg', data: Buffer.from(r.data) }));
+}
+
 async function remove(id, prisma = getPrisma()) {
   await ensureSchema(prisma);
+  await prisma.$executeRawUnsafe(`DELETE FROM "ModelTexture" WHERE "modelId" = $1`, id);
   await prisma.$executeRawUnsafe(`DELETE FROM "ModelAccessory" WHERE "unitId" = $1 OR "accessoryId" = $1`, id);
   await prisma.$executeRawUnsafe(`DELETE FROM "ModelFile" WHERE id = $1`, id);
 }
@@ -795,4 +889,5 @@ module.exports = { ensureSchema, create, list, get, file, setAssignments, export
   sendToStudio, studioQueued, claimStudio, studioFbx, reportStudio, STUDIO_STALE_MIN, STUDIO_TURNS,
   requestRbxm, saveRbxm, failRbxm, setRbxmPost, rbxmFile,
   addAccessory, updateAccessory, removeAccessory, rigBlend, uploadEdited, removeEdited, checkRigs, configHash, split, joinBack,
+  setTexture, texture, removeTexture,
   plan, checkAssignments, ModelError, PRIMARY, SECONDARY, DROP, WEAPON, MESH_NAME, SPOTS };

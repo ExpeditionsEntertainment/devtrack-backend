@@ -62,6 +62,8 @@ test('a .blend is stored, converted, named and planned for export', async () => 
   delete given.plan.embed; delete given.plan.scale; delete given.plan.fixFaces; delete given.plan.rigs;
   assert.deepEqual(given.plan.splits, []);
   delete given.plan.splits;
+  assert.deepEqual(given.plan.textures, [], 'no textures uploaded');
+  delete given.plan.textures;
   assert.deepEqual(given.plan.accessories, []);
   delete given.plan.accessories;
   // The house style of a finished unit: ArmRight, "Head Hair", numbered when there's no word, " 2" on a repeat.
@@ -316,6 +318,58 @@ test('a part holding both sides (both arms in one mesh) is split into its left a
   await store.split(id, 'Mystery', prisma, inspect);
   await ready();
   assert.deepEqual((await store.get(id, prisma)).splits, ['Pads']);
+});
+
+test('a texture uploaded for a part goes to Blender with the export, follows a split, and goes with the model', async () => {
+  const prisma = await createDb();
+  const PNG_FILE = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(64, 1)]);
+  const JPG_FILE = Buffer.concat([Buffer.from('ffd8ffe0', 'hex'), Buffer.alloc(64, 2)]);
+  const inspect = async (blend, format, splits = []) => {
+    let parts = [{ name: 'Body', verts: 8, uvs: true, missingTextures: ['Body_Diffuse.png'] }, { name: 'Pads', verts: 16, sides: true, uvs: true }];
+    const made = {};
+    for (const s of splits) {
+      const p = parts.find(x => x.name === s);
+      if (!p) continue;
+      const pieces = [1, 2].map(i => ({ name: `${s} ${i}`, verts: 8, from: s }));
+      parts = parts.flatMap(x => (x === p ? pieces : [x]));
+      made[s] = pieces.map(x => x.name);
+    }
+    return { glb: Buffer.from('glTF'), parts, blender: '5.2.3', splits: made };
+  };
+  const { id } = await store.create({ name: 'Rukia.blend', blend: BLEND }, prisma, inspect);
+  await until(async () => (await store.get(id, prisma, inspect)).status === 'ready');
+  assert.deepEqual((await store.get(id, prisma)).parts[0].missingTextures, ['Body_Diffuse.png'], 'what the .blend is missing is passed on');
+
+  await assert.rejects(store.setTexture(id, 'Nope', PNG_FILE, {}, prisma), /No part/);
+  await assert.rejects(store.setTexture(id, 'Body', Buffer.from('not an image'), {}, prisma), /PNG or JPEG/);
+  await store.setTexture(id, 'Body', JPG_FILE, { fileName: 'old.jpg', by: 'Alex' }, prisma);
+  let list = await store.setTexture(id, 'Body', PNG_FILE, { fileName: 'Body_Diffuse.png', by: 'Alex' }, prisma);
+  assert.deepEqual(list.map(t => [t.part, t.fileName, t.mime]), [['Body', 'Body_Diffuse.png', 'image/png']], 'a new one replaces the old');
+  await store.setTexture(id, 'Pads', JPG_FILE, { fileName: 'pads.jpg' }, prisma);
+  const got = await store.texture(id, list[0].id, prisma);
+  assert.deepEqual([got.mime, got.data.equals(PNG_FILE)], ['image/png', true]);
+  await assert.rejects(store.texture('another-model', list[0].id, prisma), /No such texture/);
+
+  // The export hands Blender each image and the part it goes on.
+  await store.setAssignments(id, { Body: 'Torso' }, prisma);
+  let given = null;
+  await store.exportModel(id, 'Alex', prisma, async (blend, plan) => { given = plan; return Buffer.from('FBX'); });
+  assert.deepEqual(given.textures.map(t => [t.part, t.name, t.format, t.data.length]),
+    [['Body', 'Body_Diffuse.png', 'png', PNG_FILE.length], ['Pads', 'pads.jpg', 'jpg', JPG_FILE.length]], 'by the part\'s name before it\'s renamed');
+
+  // Split: each side gets the texture; joined back, the part has it again.
+  await store.split(id, 'Pads', prisma, inspect);
+  await until(async () => (await store.get(id, prisma, inspect)).status === 'ready');
+  assert.deepEqual((await store.get(id, prisma)).textures.map(t => t.part), ['Body', 'Pads 1', 'Pads 2']);
+  await store.joinBack(id, 'Pads', prisma, inspect);
+  await until(async () => (await store.get(id, prisma, inspect)).status === 'ready');
+  list = (await store.get(id, prisma)).textures;
+  assert.deepEqual(list.map(t => [t.part, t.fileName]), [['Body', 'Body_Diffuse.png'], ['Pads', 'pads.jpg']]);
+
+  await store.removeTexture(id, list[1].id, prisma);
+  assert.deepEqual((await store.get(id, prisma)).textures.map(t => t.part), ['Body']);
+  await store.remove(id, prisma);
+  assert.equal((await prisma.$queryRawUnsafe(`SELECT count(*)::int AS n FROM "ModelTexture"`))[0].n, 0, 'removed with the model');
 });
 
 test('a conversion that fails says why', async () => {
