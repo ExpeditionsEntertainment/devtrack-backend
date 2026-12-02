@@ -5,6 +5,7 @@
 # embed  Path Mode Copy with Embed Textures ticked (false: Path Mode Auto, not embedded)
 # scale  the export dialog's Scale (0.01 or 1.0)
 # splits  parts to cut into their loose pieces first (common.split_parts), as the page shows them
+# textures  images uploaded for parts, put on them as their colour (textures.py)
 # accessories  see accessories.py
 # rigs  bone chains for bending parts, see rig.py
 # saveBlend, configHash  save a .blend instead of exporting ("Download rigged .blend"), marked with what it was made from
@@ -28,6 +29,10 @@ show_everything()
 if plan.get('splits'):
     from common import split_parts
     split_parts(plan['splits'])
+# Textures uploaded for parts the .blend came without them for (textures.py), on the parts by their names now.
+if plan.get('textures'):
+    from textures import apply_textures
+    apply_textures(plan['textures'])
 by_name = {o.name: o for o in parts()}
 
 # The parts of a weapon in the unit's own file are set aside first, so naming the body can't touch

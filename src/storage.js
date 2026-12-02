@@ -13,7 +13,8 @@
 //   .rbxm               saved from Studio and posted to Discord by the bot ("rbxm"). Gone
 //                       RBXM_DAYS after it was posted; the copy on Discord is the one people use.
 //
-// Kept: the .blend files, their previews, edited .blends, card images and references.
+// Kept: the .blend files, their previews, edited .blends, textures uploaded for parts (the page shrinks
+// them to 1024 px, Roblox's most, before they're sent), card images and references.
 // The cleanup runs once a day; Postgres reuses the room for new data (the disk's size on
 // Railway doesn't go down by itself).
 
@@ -56,6 +57,7 @@ async function report(prisma = getPrisma(), now = new Date()) {
   const [discordFree] = await prisma.$queryRawUnsafe(`SELECT COALESCE(SUM(octet_length(data)), 0)::bigint AS bytes, COUNT(*)::int AS n
     FROM "BoardImage" WHERE id IN (${DISCORD_DONE})`, c.discord);
   let models = { blend: 0, previews: 0, edited: 0, fbx: 0, rbxm: 0, count: 0 }, fbxFree = { bytes: 0, n: 0 }, rbxmFree = { bytes: 0, n: 0 };
+  let textures = { bytes: 0, n: 0 };
   if (await has(prisma, 'ModelFile')) {
     // Older databases may not have every column yet; the Models page adds them on first use.
     await require('./models/store').ensureSchema(prisma);
@@ -68,6 +70,7 @@ async function report(prisma = getPrisma(), now = new Date()) {
       FROM "ModelFile"`);
     [fbxFree] = await prisma.$queryRawUnsafe(`SELECT COALESCE(SUM(octet_length("studioFbx")), 0)::bigint AS bytes, COUNT(*)::int AS n FROM "ModelFile" WHERE ${FBX_DONE}`, c.fbx);
     [rbxmFree] = await prisma.$queryRawUnsafe(`SELECT COALESCE(SUM(octet_length(rbxm)), 0)::bigint AS bytes, COUNT(*)::int AS n FROM "ModelFile" WHERE ${RBXM_DONE}`, c.rbxm);
+    [textures] = await prisma.$queryRawUnsafe(`SELECT COALESCE(SUM(octet_length(data)), 0)::bigint AS bytes, COUNT(*)::int AS n FROM "ModelTexture"`);
   }
   let total = null;
   try { total = num((await prisma.$queryRawUnsafe(`SELECT pg_database_size(current_database())::bigint AS n`))[0].n); } catch { /* not every Postgres lets us ask */ }
@@ -77,6 +80,7 @@ async function report(prisma = getPrisma(), now = new Date()) {
     { key: 'blend', label: 'Model files (.blend)', bytes: num(models.blend), count: models.count, freeable: 0, keeps: 'Kept: the files you name the parts in.' },
     { key: 'previews', label: 'Model previews', bytes: num(models.previews), freeable: 0, keeps: 'Kept: what the Models page shows.' },
     { key: 'edited', label: 'Edited .blend files', bytes: num(models.edited), freeable: 0, keeps: 'Kept until you remove them on the Models page.' },
+    { key: 'textures', label: 'Textures uploaded for parts', bytes: num(textures.bytes), count: textures.n, freeable: 0, keeps: 'Kept with the model; removed with it.' },
     { key: 'fbx', label: 'FBX files sent to Studio', bytes: num(models.fbx), freeable: num(fbxFree.bytes), freeableCount: fbxFree.n,
       keeps: `Cleared ${STUDIO_FBX_DAYS} days after Studio imported them; a new one is made each time you send.` },
     { key: 'rbxm', label: '.rbxm files', bytes: num(models.rbxm), freeable: num(rbxmFree.bytes), freeableCount: rbxmFree.n,

@@ -174,8 +174,15 @@ function runExport(blend, plan, outName) {
       const { data, ...rest } = a;
       return { ...rest, path: accFile };
     });
+    // Textures uploaded for parts: each image written out for Blender to load (textures.py).
+    const textures = (plan.textures || []).map((t, i) => {
+      const texFile = path.join(dir, `texture${i + 1}.${t.format === 'png' ? 'png' : 'jpg'}`);
+      fs.writeFileSync(texFile, t.data);
+      const { data, ...rest } = t;
+      return { ...rest, path: texFile };
+    });
     const planFile = path.join(dir, 'plan.json');
-    fs.writeFileSync(planFile, JSON.stringify({ ...plan, accessories }));
+    fs.writeFileSync(planFile, JSON.stringify({ ...plan, accessories, textures }));
     const out = path.join(dir, outName);
     await run(file, 'export.py', [planFile, out]);
     return fs.readFileSync(out);

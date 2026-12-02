@@ -7,6 +7,8 @@
 #             splits: { part: [its pieces] } }
 # splits=list.json  parts to cut into their two sides first (common.split_parts); a side has "from": the part
 # sides     whether a part has pieces on both sides of its middle (then the page offers to split it)
+# uvs       whether it has a UV map (a texture needs one to sit right)
+# missingTextures  the images its materials use that aren't in the file (the page asks for them)
 import bpy, json, os, sys
 from mathutils import Vector
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -30,6 +32,25 @@ if opts.get('splits'):
         made = split_parts(json.load(f))
 came_from = {p: whole for whole, pieces in made.items() if len(pieces) > 1 for p in pieces}
 
+
+def missing_textures(o):
+    """The images a part's materials use that aren't in the file: not packed into it, and not found next to it
+    (they never are, on the server). The page asks for them to be uploaded."""
+    names = []
+    for slot in o.material_slots:
+        tree = slot.material.node_tree if slot.material and slot.material.node_tree else None
+        for n in (tree.nodes if tree else []):
+            img = getattr(n, 'image', None) if n.type == 'TEX_IMAGE' else None
+            if not img or img.source not in ('FILE', 'SEQUENCE', 'TILED') or img.packed_file:
+                continue
+            if img.filepath and os.path.exists(bpy.path.abspath(img.filepath)):
+                continue
+            name = bpy.path.basename(img.filepath) or img.name
+            if name not in names:
+                names.append(name)
+    return names
+
+
 out = []
 for o in parts():
     o['dt_part'] = o.name
@@ -45,6 +66,8 @@ for o in parts():
         'collection': o.users_collection[0].name if o.users_collection else None,
         'center': [round(c, 4) for c in center],
         'sides': two_sides(o),
+        'uvs': len(o.data.uv_layers) > 0,
+        'missingTextures': missing_textures(o),
         **({'from': came_from[o.name]} if o.name in came_from else {}),
     })
 

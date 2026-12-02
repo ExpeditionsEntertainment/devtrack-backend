@@ -77,7 +77,19 @@ function pageRouter() {
   router.put('/:id/assignments', wrap(async (req, res) => res.json({ assignments: await store.setAssignments(req.params.id, req.body?.assignments, undefined, req.body?.labels, req.body?.doubleSided, req.body?.rigs) })));
   // A part that holds both sides (both arms in one mesh): cut it into its left and right, or put it back together.
   // The model is opened in Blender again; the page waits for it like a new one.
-  router.post('/:id/split', wrap(async (req, res) => res.status(202).json(await store.split(req.params.id, String(req.body?.part || '')))));
+  // A texture for a part whose .blend came without it (PNG or JPEG, x-part and x-file-name headers); one per part.
+  router.post('/:id/textures', express.raw({ type: () => true, limit: '9mb' }), wrap(async (req, res) => {
+    res.status(201).json({ textures: await store.setTexture(req.params.id, header(req, 'x-part'), req.body,
+      { fileName: header(req, 'x-file-name'), by: req.user?.name || req.user?.email }) });
+  }));
+  router.get('/:id/textures/:textureId', wrap(async (req, res) => {
+    const { mime, data } = await store.texture(req.params.id, req.params.textureId);
+    res.set('Content-Type', mime);
+    res.set('Cache-Control', 'private, max-age=31536000, immutable'); // a new texture gets a new id
+    res.send(data);
+  }));
+  router.delete('/:id/textures/:textureId', wrap(async (req, res) => res.json({ textures: await store.removeTexture(req.params.id, req.params.textureId) })));
+  router.post('/:id/split',wrap(async (req, res) => res.status(202).json(await store.split(req.params.id, String(req.body?.part || '')))));
   router.post('/:id/join', wrap(async (req, res) => res.status(202).json(await store.joinBack(req.params.id, String(req.body?.part || '')))));
   // Weapons and other accessories: upload one from the page (.blend or .fbx), attach it, position it.
   router.post('/upload', express.raw({ type: () => true, limit: '40mb' }), wrap(async (req, res) => {
