@@ -9,7 +9,9 @@ const { requireRole } = require('../middleware/roles');
 
 const prisma = new PrismaClient();
 const VALID_ROLES = new Set(['owner', 'admin', 'engineer', 'qa', 'reviewer']);
-const VALID_PAGE_ACCESS = new Set(['bugs', 'suggestions', 'imports', 'expenses', 'admin', 'tasks', 'reports', 'assets', 'revenue']);
+const VALID_PAGE_ACCESS = new Set(['bugs', 'suggestions', 'expenses', 'admin', 'tasks', 'reports', 'assets', 'revenue']);
+// Pages that no longer exist. A dashboard tab still open from before may send them; drop them quietly.
+const RETIRED_PAGES = new Set(['imports']);
 const LOGIN_WINDOW_MS = parseInt(process.env.LOGIN_RATE_WINDOW_MS || `${15 * 60 * 1000}`, 10);
 const LOGIN_MAX_ATTEMPTS = parseInt(process.env.LOGIN_RATE_MAX_ATTEMPTS || '8', 10);
 const loginAttempts = new Map();
@@ -57,12 +59,6 @@ async function ensureUserAccessColumn() {
   await prisma.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "pageAccess" TEXT[]`);
   await prisma.$executeRawUnsafe(`
     UPDATE "User"
-    SET "pageAccess" = array_append(COALESCE("pageAccess", ARRAY[]::text[]), 'imports')
-    WHERE role IN ('owner', 'admin', 'engineer')
-      AND NOT ('imports' = ANY(COALESCE("pageAccess", ARRAY[]::text[])))
-  `);
-  await prisma.$executeRawUnsafe(`
-    UPDATE "User"
     SET "pageAccess" = array_append(COALESCE("pageAccess", ARRAY[]::text[]), 'reports')
     WHERE role IN ('owner', 'admin', 'engineer')
       AND NOT ('reports' = ANY(COALESCE("pageAccess", ARRAY[]::text[])))
@@ -70,8 +66,8 @@ async function ensureUserAccessColumn() {
 }
 
 function defaultPageAccess(role) {
-  if (['owner', 'admin'].includes(role)) return ['bugs', 'suggestions', 'imports', 'expenses', 'admin', 'tasks', 'reports', 'assets'];
-  if (role === 'engineer') return ['bugs', 'suggestions', 'imports', 'tasks', 'reports'];
+  if (['owner', 'admin'].includes(role)) return ['bugs', 'suggestions', 'expenses', 'admin', 'tasks', 'reports', 'assets'];
+  if (role === 'engineer') return ['bugs', 'suggestions', 'tasks', 'reports'];
   return ['bugs'];
 }
 
@@ -134,11 +130,12 @@ router.patch('/users/:id', auth, requireRole('admin'), async (req, res) => {
       select: { id: true, email: true, name: true, role: true, createdAt: true }
     });
     if (pageAccess !== undefined) {
-      if (!Array.isArray(pageAccess) || pageAccess.some(page => !VALID_PAGE_ACCESS.has(page))) {
+      const access = Array.isArray(pageAccess) ? pageAccess.filter(page => !RETIRED_PAGES.has(page)) : pageAccess;
+      if (!Array.isArray(access) || access.some(page => !VALID_PAGE_ACCESS.has(page))) {
         return res.status(400).json({ error: 'Invalid page access' });
       }
-      await prisma.$executeRawUnsafe(`UPDATE "User" SET "pageAccess" = $1 WHERE id = $2`, pageAccess, req.params.id);
-      user.pageAccess = pageAccess;
+      await prisma.$executeRawUnsafe(`UPDATE "User" SET "pageAccess" = $1 WHERE id = $2`, access, req.params.id);
+      user.pageAccess = access;
     } else {
       user.pageAccess = await getPageAccess(user.id, user.role);
     }

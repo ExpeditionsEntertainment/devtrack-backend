@@ -4,16 +4,10 @@ const auth = require('../middleware/auth');
 const { hasRole } = require('../middleware/roles');
 
 const prisma = new PrismaClient();
-const PAGE_KEYS = ['bugs', 'suggestions', 'imports', 'expenses', 'admin', 'tasks', 'reports', 'assets', 'revenue'];
+const PAGE_KEYS = ['bugs', 'suggestions', 'expenses', 'admin', 'tasks', 'reports', 'assets', 'revenue'];
 
 async function ensureUserAccessColumn() {
   await prisma.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "pageAccess" TEXT[]`);
-  await prisma.$executeRawUnsafe(`
-    UPDATE "User"
-    SET "pageAccess" = array_append(COALESCE("pageAccess", ARRAY[]::text[]), 'imports')
-    WHERE role IN ('owner', 'admin', 'engineer')
-      AND NOT ('imports' = ANY(COALESCE("pageAccess", ARRAY[]::text[])))
-  `);
   await prisma.$executeRawUnsafe(`
     UPDATE "User"
     SET "pageAccess" = array_append(COALESCE("pageAccess", ARRAY[]::text[]), 'reports')
@@ -68,10 +62,10 @@ router.get('/', auth, async (req, res) => {
         u.email,
         u.role,
         CASE
-          WHEN u.role = 'owner' THEN ARRAY['bugs','suggestions','imports','expenses','admin','tasks','reports','assets']::text[]
+          WHEN u.role = 'owner' THEN ARRAY['bugs','suggestions','expenses','admin','tasks','reports','assets']::text[]
           ELSE COALESCE(u."pageAccess", CASE
-          WHEN u.role = 'admin' THEN ARRAY['bugs','suggestions','imports','expenses','admin','tasks','reports','assets']::text[]
-          WHEN u.role = 'engineer' THEN ARRAY['bugs','suggestions','imports','tasks','reports']::text[]
+          WHEN u.role = 'admin' THEN ARRAY['bugs','suggestions','expenses','admin','tasks','reports','assets']::text[]
+          WHEN u.role = 'engineer' THEN ARRAY['bugs','suggestions','tasks','reports']::text[]
           WHEN u.role IN ('qa', 'reviewer') THEN ARRAY['bugs']::text[]
           ELSE ARRAY['bugs']::text[]
         END)

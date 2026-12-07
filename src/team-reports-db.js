@@ -51,7 +51,8 @@ async function getReport(prisma, id) {
 const ACTIVITY_CAP_PER_ENGINEER = 50;
 
 // Gathers each engineer's activity within [start, end] from the real audit
-// trails: ReportHistory (bugs/suggestions), ImportHistory (imports), and
+// trails: ReportHistory (bugs/suggestions), ImportHistory (the retired Imports
+// page; nothing writes it now, but older weeks still read it), and
 // BoardTaskHistory (dev board tasks — status/assignee/tag transitions).
 // This is genuine "did X then Y" history, not just a snapshot of current
 // state for items touched in the window.
