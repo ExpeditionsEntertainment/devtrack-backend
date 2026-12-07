@@ -134,18 +134,6 @@ async function alert(payload) {
   }
 }
 
-async function importStatus(payload) {
-  try {
-    await axios.post(`${BOT_WEBHOOK}/import-status`, payload, {
-      headers: { 'x-bot-secret': BOT_SECRET },
-      timeout: 5000,
-    });
-    console.log(`[Notifier] Import status sent: ${payload.status}`);
-  } catch (err) {
-    console.error('[Notifier] Failed to send import status:', err.message);
-  }
-}
-
 async function patchFixNotice(payload) {
   try {
     await axios.post(`${BOT_WEBHOOK}/patch-fix`, payload, {
@@ -216,4 +204,4 @@ function boardPing(payload) {
   return deliver('/board-ping', payload, { timeout: 20000 });
 }
 
-module.exports = { boardDigest, boardPing, postRbxm, startOutbox, drainOutbox, notify, alert, importStatus, patchFixNotice, notifyTesters, notifyReportPauseState, qaCheck, qaCheckUpdate };
+module.exports = { boardDigest, boardPing, postRbxm, startOutbox, drainOutbox, notify, alert, patchFixNotice, notifyTesters, notifyReportPauseState, qaCheck, qaCheckUpdate };
