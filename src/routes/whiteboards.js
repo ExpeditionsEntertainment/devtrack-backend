@@ -1,0 +1,77 @@
+// The Whiteboard page's API, for the same people as the Assets board: admins, and anyone
+// with the Assets box ticked on their account (Admin > Page Access).
+//
+//   GET    /                  the boards, without their scenes
+//   POST   /                  a new board { name }
+//   GET    /:id               one board and its scene
+//   PUT    /:id/scene         save { elements, app, baseVersion }: merged element by element
+//   PATCH  /:id               rename { name }
+//   DELETE /:id               archive it
+//   POST   /:id/files         pictures { files: [{ id, mimeType, dataURL, created }] }
+//   GET    /:id/files?ids=    pictures by id (all of them without ids)
+//   PUT    /:id/preview       the small picture for the list { dataURL }
+//
+// Every change is announced on /api/events as whiteboard.changed, so anyone looking at
+// the board pulls it in.
+
+const express = require('express');
+const auth = require('../middleware/auth');
+const { requirePageAccess } = require('../middleware/page-access');
+const W = require('../whiteboards');
+
+const who = req => req.user?.name || req.user?.email || null;
+
+function announce(id, kind, req, version = null) {
+  try {
+    require('../events').broadcast('whiteboard.changed', { id, kind, version, by: who(req), userId: req.user?.id || null, timestamp: new Date().toISOString() });
+  } catch { /* nobody listening */ }
+}
+
+/** guard: what runs before every route (the demo server signs people in its own way). */
+function whiteboardRouter({ guard = [auth, requirePageAccess('assets')], prisma } = {}) {
+  const router = express.Router();
+  const db = () => prisma || undefined;
+  const wrap = fn => (req, res) => fn(req, res).catch(err => {
+    if (!(err instanceof W.WhiteboardError)) console.error('[Whiteboards]', err);
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'Something went wrong. Nothing was changed.' });
+  });
+
+  router.use(express.json({ limit: '8mb' }));
+  router.use(...guard);
+
+  router.get('/', wrap(async (req, res) => res.json(await W.list(db()))));
+  router.post('/', wrap(async (req, res) => {
+    const board = await W.create(req.body?.name, who(req), db());
+    announce(board.id, 'created', req, board.version);
+    res.status(201).json(board);
+  }));
+  router.get('/:id', wrap(async (req, res) => res.json(await W.get(req.params.id, db()))));
+  router.put('/:id/scene', wrap(async (req, res) => {
+    const out = await W.save(req.params.id, req.body || {}, who(req), db());
+    if (out.saved) announce(req.params.id, 'scene', req, out.version);
+    res.json(out);
+  }));
+  router.patch('/:id', wrap(async (req, res) => {
+    const board = await W.rename(req.params.id, req.body?.name, db());
+    announce(board.id, 'name', req, board.version);
+    res.json(board);
+  }));
+  router.delete('/:id', wrap(async (req, res) => {
+    await W.remove(req.params.id, who(req), db());
+    announce(req.params.id, 'removed', req);
+    res.json({ ok: true });
+  }));
+  router.post('/:id/files', wrap(async (req, res) => res.json(await W.addFiles(req.params.id, req.body?.files, who(req), db()))));
+  router.get('/:id/files', wrap(async (req, res) => {
+    const ids = typeof req.query.ids === 'string' && req.query.ids ? req.query.ids.split(',') : null;
+    res.json({ files: await W.files(req.params.id, ids, db()) });
+  }));
+  router.put('/:id/preview', wrap(async (req, res) => {
+    await W.setPreview(req.params.id, req.body?.dataURL ?? null, db());
+    announce(req.params.id, 'preview', req);
+    res.json({ ok: true });
+  }));
+  return router;
+}
+
+module.exports = { whiteboardRouter };

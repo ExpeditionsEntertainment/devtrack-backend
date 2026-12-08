@@ -1,0 +1,189 @@
+// The Whiteboard page: boards, saving and merging scenes, pictures, previews, and the HTTP routes.
+// The database is PGlite.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const express = require('express');
+const jwt = require('jsonwebtoken');
+const { PGlite } = require('@electric-sql/pglite');
+
+process.env.TZ = 'UTC';
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-secret';
+const W = require('../src/whiteboards');
+const { whiteboardRouter } = require('../src/routes/whiteboards');
+
+async function createDb() {
+  const pg = new PGlite();
+  await pg.exec(`SET TIME ZONE 'UTC'`);
+  return {
+    $queryRawUnsafe: async (sql, ...values) => (await pg.query(sql, values)).rows,
+    $executeRawUnsafe: async (sql, ...values) => (await pg.query(sql, values)).affectedRows ?? 0,
+  };
+}
+
+// An Excalidraw element, cut down to what the merge looks at.
+const el = (id, version, extra = {}) => ({ id, type: 'rectangle', version, versionNonce: 100, index: `a${id}`, x: 0, y: 0, ...extra });
+const PNG = 'data:image/png;base64,iVBORw0KGgo=';
+
+test('merge keeps the newer copy of each element, and a tie goes the same way both times', () => {
+  const stored = [el('1', 3), el('2', 1)];
+  const { elements, changed } = W.merge(stored, [el('1', 2, { x: 99 }), el('2', 4, { x: 7 }), el('3', 1)]);
+  assert.equal(changed, true);
+  assert.deepEqual(elements.map(e => [e.id, e.version, e.x]), [['1', 3, 0], ['2', 4, 7], ['3', 1, 0]]);
+
+  const a = el('1', 5, { versionNonce: 10, x: 1 });
+  const b = el('1', 5, { versionNonce: 20, x: 2 });
+  assert.equal(W.merge([a], [b]).elements[0].x, 1);
+  assert.equal(W.merge([b], [a]).elements[0].x, 1);
+  assert.equal(W.merge([a], [b]).changed, false);
+});
+
+test('merge stacks elements by their fractional index', () => {
+  const { elements } = W.merge([el('b', 1, { index: 'a2' })], [el('a', 1, { index: 'a1' }), el('c', 1, { index: 'a3' })]);
+  assert.deepEqual(elements.map(e => e.id), ['a', 'b', 'c']);
+});
+
+test('boards are made, listed, renamed and archived', async () => {
+  const prisma = await createDb();
+  await assert.rejects(W.create('   ', 'Olive', prisma), /name/);
+  const a = await W.create('  Launch   plan ', 'Olive', prisma);
+  assert.equal(a.name, 'Launch plan');
+  assert.equal(a.version, 0);
+  assert.equal(a.createdBy, 'Olive');
+  const b = await W.create('Map ideas', 'Dana', prisma);
+  await W.save(b.id, { elements: [el('1', 1), el('2', 1, { isDeleted: true })], baseVersion: 0 }, 'Dana', prisma);
+
+  const list = await W.list(prisma);
+  assert.deepEqual(list.map(x => x.name), ['Map ideas', 'Launch plan']);
+  assert.equal(list[0].shapes, 1, 'deleted elements are not counted');
+  assert.equal(list[0].elements, undefined, 'the list leaves scenes out');
+
+  assert.equal((await W.rename(a.id, 'Launch day', prisma)).name, 'Launch day');
+  await W.remove(a.id, 'Olive', prisma);
+  assert.deepEqual((await W.list(prisma)).map(x => x.name), ['Map ideas']);
+  await assert.rejects(W.get(a.id, prisma), err => err.status === 404);
+});
+
+test('two people saving from the same version both keep their work', async () => {
+  const prisma = await createDb();
+  const board = await W.create('Plan', 'Olive', prisma);
+  const first = await W.save(board.id, { elements: [el('1', 1)], baseVersion: 0 }, 'Olive', prisma);
+  assert.deepEqual([first.version, first.saved, first.elements], [1, true, undefined]);
+
+  // Dana's copy is still at version 1 when Olive saves again, and Dana then saves her own shape.
+  await W.save(board.id, { elements: [el('1', 2, { x: 50 })], baseVersion: 1 }, 'Olive', prisma);
+  const dana = await W.save(board.id, { elements: [el('1', 1), el('2', 1)], baseVersion: 1 }, 'Dana', prisma);
+  assert.equal(dana.version, 3);
+  assert.deepEqual(dana.elements.map(e => [e.id, e.x]), [['1', 50], ['2', 0]], 'Dana gets Olive’s change back');
+
+  const stored = await W.get(board.id, prisma);
+  assert.deepEqual(stored.elements.map(e => [e.id, e.version]), [['1', 2], ['2', 1]]);
+  assert.equal(stored.updatedBy, 'Dana');
+
+  // Nothing new: no new version.
+  const same = await W.save(board.id, { elements: [el('2', 1)], baseVersion: 3 }, 'Dana', prisma);
+  assert.deepEqual([same.version, same.saved], [3, false]);
+});
+
+test('saves at the same moment are retried, not lost', async () => {
+  const prisma = await createDb();
+  const board = await W.create('Busy', 'Olive', prisma);
+  await Promise.all(['a', 'b', 'c', 'd'].map(id => W.save(board.id, { elements: [el(id, 1)], baseVersion: 0 }, id, prisma)));
+  const stored = await W.get(board.id, prisma);
+  assert.deepEqual(stored.elements.map(e => e.id).sort(), ['a', 'b', 'c', 'd']);
+  assert.equal(stored.version, 4);
+});
+
+test('saving checks what it is given', async () => {
+  const prisma = await createDb();
+  const board = await W.create('Checks', 'Olive', prisma);
+  await assert.rejects(W.save(board.id, { elements: 'no' }, 'x', prisma), err => err.status === 400);
+  await assert.rejects(W.save(board.id, { elements: [{ id: 'x' }] }, 'x', prisma), /version/);
+  await assert.rejects(W.save('missing', { elements: [] }, 'x', prisma), err => err.status === 404);
+  const big = [el('big', 1, { text: 'x'.repeat(W.LIMITS.sceneBytes) })];
+  await assert.rejects(W.save(board.id, { elements: big, baseVersion: 0 }, 'x', prisma), err => err.status === 413);
+
+  // The background colour is kept; anything else about the view is not.
+  await W.save(board.id, { elements: [], app: { viewBackgroundColor: '#121212', zoom: 3, theme: 'dark' }, baseVersion: 0 }, 'x', prisma);
+  assert.deepEqual((await W.get(board.id, prisma)).app, { viewBackgroundColor: '#121212' });
+  await W.save(board.id, { elements: [], app: { viewBackgroundColor: 'red; drop' }, baseVersion: 1 }, 'x', prisma);
+  assert.deepEqual((await W.get(board.id, prisma)).app, { viewBackgroundColor: '#121212' });
+});
+
+test('pictures are stored once each, by board, and only as raster images', async () => {
+  const prisma = await createDb();
+  const board = await W.create('Refs', 'Olive', prisma);
+  const other = await W.create('Other', 'Olive', prisma);
+  const r = await W.addFiles(board.id, [{ id: 'f1', mimeType: 'image/png', dataURL: PNG, created: 1700000000000 }], 'Olive', prisma);
+  assert.deepEqual(r.saved, ['f1']);
+  await W.addFiles(board.id, [{ id: 'f1', mimeType: 'image/png', dataURL: 'data:image/png;base64,AAAA' }], 'Dana', prisma);
+  await assert.rejects(W.addFiles(board.id, [{ id: 'f2', mimeType: 'image/svg+xml', dataURL: 'data:image/svg+xml;base64,PHN2Zz4=' }], 'x', prisma), err => err.status === 415);
+  await assert.rejects(W.addFiles(board.id, [{ id: 'f3', mimeType: 'image/png', dataURL: 'data:image/jpeg;base64,AAAA' }], 'x', prisma), /did not come through/);
+
+  const got = await W.files(board.id, ['f1', 'nope'], prisma);
+  assert.deepEqual(got, [{ id: 'f1', mimeType: 'image/png', dataURL: PNG, created: 1700000000000 }], 'the first copy stays');
+  assert.deepEqual(await W.files(other.id, null, prisma), []);
+  assert.deepEqual((await W.get(board.id, prisma)).fileIds, ['f1']);
+});
+
+test('the preview must be a small picture', async () => {
+  const prisma = await createDb();
+  const board = await W.create('Preview', 'Olive', prisma);
+  await W.setPreview(board.id, PNG, prisma);
+  assert.equal((await W.list(prisma))[0].preview, PNG);
+  await assert.rejects(W.setPreview(board.id, 'javascript:alert(1)', prisma), /preview/);
+  await assert.rejects(W.setPreview(board.id, `data:image/png;base64,${'A'.repeat(W.LIMITS.previewBytes)}`, prisma), /preview/);
+  await W.setPreview(board.id, null, prisma);
+  assert.equal((await W.list(prisma))[0].preview, null);
+});
+
+test('the routes: signed in with the Assets page, and every change announced', async t => {
+  const prisma = await createDb();
+  const events = require('../src/events');
+  const heard = [];
+  const real = events.broadcast;
+  events.broadcast = (event, payload) => heard.push([event, payload.kind, payload.by]);
+  t.after(() => { events.broadcast = real; });
+
+  const app = express();
+  app.use('/api/whiteboards', whiteboardRouter({ prisma }));
+  const server = await new Promise(resolve => { const s = app.listen(0, () => resolve(s)); });
+  t.after(() => server.close());
+  const base = `http://localhost:${server.address().port}/api/whiteboards`;
+  const token = role => jwt.sign({ id: `u-${role}`, name: role === 'admin' ? 'Ada Admin' : 'Quinn', role }, process.env.JWT_SECRET);
+  const call = async (method, path, body, role = 'admin') => {
+    const res = await fetch(`${base}${path}`, {
+      method, headers: { 'Content-Type': 'application/json', ...(role ? { Authorization: `Bearer ${token(role)}` } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  assert.equal((await call('GET', '/', null, null)).status, 401);
+  const created = await call('POST', '/', { name: 'Roadmap' });
+  assert.equal(created.status, 201);
+  const id = created.body.id;
+  assert.equal(created.body.createdBy, 'Ada Admin');
+
+  const saved = await call('PUT', `/${id}/scene`, { elements: [el('1', 1)], baseVersion: 0 });
+  assert.deepEqual([saved.status, saved.body.version], [200, 1]);
+  const files = await call('POST', `/${id}/files`, { files: [{ id: 'f1', mimeType: 'image/png', dataURL: PNG }] });
+  assert.deepEqual(files.body.saved, ['f1']);
+  assert.equal((await call('GET', `/${id}/files?ids=f1`)).body.files.length, 1);
+  const board = await call('GET', `/${id}`);
+  assert.deepEqual([board.body.version, board.body.elements.length, board.body.fileIds], [1, 1, ['f1']]);
+  assert.equal((await call('PATCH', `/${id}`, { name: '' })).status, 400);
+  assert.equal((await call('PATCH', `/${id}`, { name: 'Roadmap 2' })).body.name, 'Roadmap 2');
+  assert.equal((await call('PUT', `/${id}/preview`, { dataURL: PNG })).status, 200);
+  assert.equal((await call('DELETE', `/${id}`)).status, 200);
+  assert.equal((await call('GET', `/${id}`)).status, 404);
+
+  // A big scene gets past the body limit (the global 100 KB one is skipped for this path in index.js).
+  const roomy = await call('POST', '/', { name: 'Roomy' });
+  const wide = await call('PUT', `/${roomy.body.id}/scene`, { elements: [el('1', 1, { text: 'x'.repeat(500 * 1024) })], baseVersion: 0 });
+  assert.equal(wide.status, 200);
+
+  assert.deepEqual(heard.filter(([e]) => e === 'whiteboard.changed').map(([, kind]) => kind),
+    ['created', 'scene', 'name', 'preview', 'removed', 'created', 'scene']);
+  assert.ok(heard.every(([, , by]) => by === 'Ada Admin'));
+});
