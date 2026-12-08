@@ -6,6 +6,7 @@ const auth = require('../middleware/auth');
 const sessions = require('../sessions');
 const access = require('../access-log');
 const { requireRole } = require('../middleware/roles');
+const signin = require('../signin');
 
 const prisma = new PrismaClient();
 const VALID_ROLES = new Set(['owner', 'admin', 'engineer', 'qa', 'reviewer']);
@@ -78,6 +79,136 @@ async function getPageAccess(userId, role) {
   return rows[0]?.pageAccess || defaultPageAccess(role);
 }
 
+// A finished sign-in: kept for Admin's Sign-ins (its id goes in the token), and the token itself.
+async function startSignIn(req, user) {
+  const sid = await sessions.start(req, user.id).catch(err => { console.error('[Sessions] Keeping a sign-in failed:', err.message); return undefined; });
+  const token = jwt.sign(
+    { id: user.id, email: user.email, name: user.name, role: user.role, ...(sid ? { sid } : {}) },
+    process.env.JWT_SECRET,
+    { expiresIn: '7d' }
+  );
+  const pageAccess = await getPageAccess(user.id, user.role);
+  return { token, user: { id: user.id, email: user.email, name: user.name, role: user.role, pageAccess } };
+}
+
+const allowedOrigins = () => [
+  ...(process.env.CORS_ORIGIN || 'https://aedevtrack.netlify.app').split(','),
+  process.env.DASHBOARD_URL || '',
+].map(o => o.trim().replace(/\/+$/, '')).filter(Boolean);
+
+// GET /api/auth/options: what the sign-in page should offer (no sign-in needed).
+router.get('/options', async (req, res) => {
+  try {
+    res.json({ discord: signin.discordConfig().ready, password: !(await signin.discordOnly()) });
+  } catch (err) {
+    res.json({ discord: signin.discordConfig().ready, password: true });
+  }
+});
+
+// GET /api/auth/discord?to=<dashboard page>: off to Discord to sign in.
+router.get('/discord', (req, res) => {
+  const to = signin.safeReturn(req.query.to, allowedOrigins());
+  if (!to) return res.status(400).send('That page is not a DevTrack page.');
+  if (!signin.discordConfig().ready) return res.redirect(`${to}#signin_error=not_set_up`);
+  const { state, nonce } = signin.makeState(to);
+  res.cookie('dt_discord', nonce, { httpOnly: true, secure: req.secure, sameSite: 'lax', path: '/api/auth/discord', maxAge: signin.STATE_MINUTES * 60 * 1000 });
+  res.redirect(signin.authorizeUrl(state, req));
+});
+
+// GET /api/auth/discord/callback: Discord sends the browser back here.
+router.get('/discord/callback', async (req, res) => {
+  const cookieNonce = (String(req.headers.cookie || '').match(/(?:^|;\s*)dt_discord=([^;]+)/) || [])[1];
+  const st = signin.readState(req.query.state, cookieNonce);
+  const to = st.to && signin.safeReturn(st.to, allowedOrigins());
+  if (!to) return res.status(400).send('This sign-in link is broken. Go back to DevTrack and try again.');
+  res.clearCookie('dt_discord', { path: '/api/auth/discord' });
+  const back = reason => res.redirect(`${to}#signin_error=${reason}`);
+  if (req.query.error) return back(req.query.error === 'access_denied' ? 'cancelled' : 'failed');
+  if (!st.ok) return back(st.reason || 'failed');
+  if (!req.query.code) return back('failed');
+
+  let who;
+  try {
+    who = await signin.discordUser(req.query.code, req);
+  } catch (err) {
+    console.error('[Discord sign-in]', err.message);
+    return back('failed');
+  }
+  const attempt = `${who.username || who.name || 'discord'} (${who.id})`;
+  res.locals.accessNoted = true;
+  try {
+    await ensureUserAccessColumn();
+    const user = await signin.userByDiscordId(who.id);
+    if (!user) {
+      access.record(req, { kind: 'signin_failed', attempt, detail: 'Discord account not on the list' });
+      return back('not_allowed');
+    }
+    access.record(req, { kind: 'signin', userId: user.id, attempt, detail: 'With Discord' });
+    const done = await startSignIn(req, user);
+    res.redirect(`${to}#signin=${signin.issueCode(done)}`);
+  } catch (err) {
+    console.error('[Discord sign-in]', err.message);
+    back('failed');
+  }
+});
+
+// POST /api/auth/discord/exchange { code }: the page swaps its one-use code for the sign-in.
+router.post('/discord/exchange', (req, res) => {
+  const done = signin.redeemCode(req.body?.code);
+  if (!done) return res.status(400).json({ error: 'That sign-in has run out. Try again.' });
+  res.json(done);
+});
+
+// Owner: the "Discord only" switch and private keys for scripts.
+router.get('/settings', auth, requireRole('owner'), async (req, res) => {
+  try {
+    res.json({
+      discordOnly: await signin.discordOnly(),
+      discordReady: signin.discordConfig().ready,
+      youHaveDiscord: Boolean(await signin.discordIdOf(req.user.id)),
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not load sign-in settings' });
+  }
+});
+
+router.put('/settings', auth, requireRole('owner'), async (req, res) => {
+  const on = req.body?.discordOnly === true;
+  try {
+    if (on) {
+      if (!signin.discordConfig().ready) return res.status(400).json({ error: 'Discord sign-in is not set up on the server yet' });
+      if (!(await signin.discordIdOf(req.user.id))) return res.status(400).json({ error: 'Put your own Discord ID on your account first, or you would lock yourself out' });
+    }
+    await signin.setDiscordOnly(on, req.user.name);
+    res.json({ discordOnly: on });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not save that' });
+  }
+});
+
+router.get('/keys', auth, requireRole('owner'), async (req, res) => {
+  try { res.json(await signin.listKeys()); } catch (err) { res.status(500).json({ error: 'Could not load keys' }); }
+});
+
+router.post('/keys', auth, requireRole('owner'), async (req, res) => {
+  if (!req.body?.userId) return res.status(400).json({ error: 'Pick the account the key is for' });
+  try {
+    const made = await signin.createKey({ userId: req.body.userId, name: req.body.name, by: req.user.name });
+    res.status(201).json(made);
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'Could not make a key' });
+  }
+});
+
+router.delete('/keys/:id', auth, requireRole('owner'), async (req, res) => {
+  try {
+    if (!(await signin.revokeKey(req.params.id))) return res.status(404).json({ error: 'No such key' });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not remove the key' });
+  }
+});
+
 // POST /api/auth/change-password — any logged-in user changes their own password
 router.post('/change-password', auth, async (req, res) => {
   const { currentPassword, newPassword } = req.body;
@@ -86,6 +217,7 @@ router.post('/change-password', auth, async (req, res) => {
   if (newPassword.length < 8)
     return res.status(400).json({ error: 'New password must be at least 8 characters' });
   try {
+    if (await signin.discordOnly()) return res.status(400).json({ error: 'Passwords are off; you sign in with Discord' });
     const user = await prisma.user.findUnique({ where: { id: req.user.id } });
     const valid = await bcrypt.compare(currentPassword, user.password);
     if (!valid) return res.status(401).json({ error: 'Current password is incorrect' });
@@ -99,7 +231,9 @@ router.post('/change-password', auth, async (req, res) => {
 
 // PATCH /api/auth/users/:id — admin updates any user
 router.patch('/users/:id', auth, requireRole('admin'), async (req, res) => {
-  const { name, email, role, password, pageAccess } = req.body;
+  const { name, email, role, password, pageAccess, discordId } = req.body;
+  const discord = discordId === undefined ? null : signin.cleanDiscordId(discordId);
+  if (discord?.error) return res.status(400).json({ error: discord.error });
   const data = {};
   if (name)  data.name  = name;
   if (email) data.email = email;
@@ -125,10 +259,12 @@ router.patch('/users/:id', auth, requireRole('admin'), async (req, res) => {
       return res.status(403).json({ error: 'Owner accounts cannot be edited by admins' });
     }
 
+    if (discord) await signin.setDiscordId(req.params.id, discord.value);
     const user = await prisma.user.update({
       where: { id: req.params.id }, data,
       select: { id: true, email: true, name: true, role: true, createdAt: true }
     });
+    user.discordId = await signin.discordIdOf(user.id);
     if (pageAccess !== undefined) {
       const access = Array.isArray(pageAccess) ? pageAccess.filter(page => !RETIRED_PAGES.has(page)) : pageAccess;
       if (!Array.isArray(access) || access.some(page => !VALID_PAGE_ACCESS.has(page))) {
@@ -143,6 +279,7 @@ router.patch('/users/:id', auth, requireRole('admin'), async (req, res) => {
     res.json({ user });
   } catch (err) {
     if (err.code === 'P2025') return res.status(404).json({ error: 'User not found' });
+    if (err.status) return res.status(err.status).json({ error: err.message });
     res.status(500).json({ error: 'Could not update user' });
   }
 });
@@ -176,6 +313,13 @@ router.post('/login', async (req, res) => {
     return res.status(400).json({ error: 'Email and password required' });
 
   const key = loginKey(req, email);
+  try {
+    if (await signin.discordOnly()) {
+      res.locals.accessNoted = true;
+      access.record(req, { kind: 'signin_failed', attempt: String(email), detail: 'Tried a password; passwords are off' });
+      return res.status(403).json({ error: 'Password sign-in is off. Sign in with Discord.' });
+    }
+  } catch { /* the setting can't be read: fall through to the password check */ }
   // Every attempt goes in the owner's Access tab (never the password).
   const note = (kind, userId, detail) => { res.locals.accessNoted = true; access.record(req, { kind, userId, attempt: String(email), detail }); };
   if (isRateLimited(key)) {
@@ -200,20 +344,7 @@ router.post('/login', async (req, res) => {
     }
     clearLoginFailures(key);
     note('signin', user.id, null);
-
-    // The sign-in is kept (when, where from, what device) for Admin's Sign-ins; its id goes in the token.
-    const sid = await sessions.start(req, user.id).catch(err => { console.error('[Sessions] Keeping a sign-in failed:', err.message); return undefined; });
-    const token = jwt.sign(
-      { id: user.id, email: user.email, name: user.name, role: user.role, ...(sid ? { sid } : {}) },
-      process.env.JWT_SECRET,
-      { expiresIn: '7d' }
-    );
-    const pageAccess = await getPageAccess(user.id, user.role);
-
-    res.json({
-      token,
-      user: { id: user.id, email: user.email, name: user.name, role: user.role, pageAccess }
-    });
+    res.json(await startSignIn(req, user));
   } catch (err) {
     res.status(500).json({ error: 'Login failed' });
   }
@@ -221,9 +352,17 @@ router.post('/login', async (req, res) => {
 
 // POST /api/auth/register (first-user setup only; admin-only after that)
 router.post('/register', async (req, res) => {
-  const { email, password, name } = req.body;
+  const { name } = req.body;
+  let { email, password } = req.body;
+  const discord = signin.cleanDiscordId(req.body.discordId);
+  if (discord.error) return res.status(400).json({ error: discord.error });
+  // Someone let in with Discord needs no email or password: they get a stand-in email and a password nobody knows.
+  if (discord.value) {
+    if (!email) email = `discord-${discord.value}@users.devtrack`;
+    if (!password) password = require('crypto').randomBytes(24).toString('base64url');
+  }
   if (!email || !password || !name)
-    return res.status(400).json({ error: 'Email, password, and name required' });
+    return res.status(400).json({ error: 'A name and a Discord ID (or email and password) are required' });
   if (password.length < 8)
     return res.status(400).json({ error: 'Password must be at least 8 characters' });
 
@@ -243,11 +382,14 @@ router.post('/register', async (req, res) => {
     const exists = await prisma.user.findUnique({ where: { email } });
     if (exists) return res.status(409).json({ error: 'Email already registered' });
 
+    if (discord.value && await signin.userByDiscordId(discord.value))
+      return res.status(409).json({ error: 'That Discord ID is already on another account' });
     const hashed = await bcrypt.hash(password, 10);
     const role = userCount === 0 ? 'owner' : 'engineer';
     const user = await prisma.user.create({
       data: { email, password: hashed, name, role }
     });
+    if (discord.value) await signin.setDiscordId(user.id, discord.value);
     const pageAccess = defaultPageAccess(role);
     await prisma.$executeRawUnsafe(`UPDATE "User" SET "pageAccess" = $1 WHERE id = $2`, pageAccess, user.id);
 
@@ -262,7 +404,7 @@ router.post('/register', async (req, res) => {
 
     res.status(201).json({
       token,
-      user: { id: user.id, email: user.email, name: user.name, role: user.role, pageAccess }
+      user: { id: user.id, email: user.email, name: user.name, role: user.role, pageAccess, discordId: discord.value }
     });
   } catch (err) {
     res.status(500).json({ error: 'Registration failed' });
@@ -272,7 +414,7 @@ router.post('/register', async (req, res) => {
 // POST /api/auth/logout: ends this session, so its token stops working.
 router.post('/logout', auth, async (req, res) => {
   try {
-    await sessions.end(req.sessionId, req.user.name || 'themselves');
+    if (req.sessionId) await sessions.end(req.sessionId, req.user.name || 'themselves');
     access.record(req, { kind: 'signout', userId: req.user.id });
     res.json({ ok: true });
   } catch (err) {
@@ -288,7 +430,11 @@ router.get('/me', auth, async (req, res) => {
       where: { id: req.user.id },
       select: { id: true, email: true, name: true, role: true }
     });
-    if (user) user.pageAccess = await getPageAccess(user.id, user.role);
+    if (user) {
+      user.pageAccess = await getPageAccess(user.id, user.role);
+      user.discordId = await signin.discordIdOf(user.id);
+      user.passwordsOff = await signin.discordOnly();
+    }
     res.json(user);
   } catch (err) {
     res.status(500).json({ error: 'Could not fetch user' });
