@@ -20,6 +20,7 @@ async function ensureUserAccessColumn() {
 router.get('/', auth, async (req, res) => {
   try {
     await ensureUserAccessColumn();
+    await require('../signin').ensureSchema();
     const includeRoleAccounts = req.query.includeRoleAccounts === 'true' && hasRole(req.user, ['admin']);
     const roleFilter = includeRoleAccounts ? '' : `WHERE u.role NOT IN ('admin', 'owner')`;
 
@@ -61,6 +62,7 @@ router.get('/', auth, async (req, res) => {
         u.name,
         u.email,
         u.role,
+        u."discordId",
         CASE
           WHEN u.role = 'owner' THEN ARRAY['bugs','suggestions','expenses','admin','tasks','reports','assets']::text[]
           ELSE COALESCE(u."pageAccess", CASE
