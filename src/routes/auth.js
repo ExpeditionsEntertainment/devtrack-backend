@@ -422,6 +422,38 @@ router.post('/logout', auth, async (req, res) => {
   }
 });
 
+// Your own sign-ins (My account): where you are signed in, and signing one of them out.
+// GET /api/auth/sessions
+router.get('/sessions', auth, async (req, res) => {
+  try {
+    res.json(await sessions.ofUser(req.user.id, { currentSid: req.sessionId, limit: req.query.limit }));
+  } catch (err) {
+    res.status(500).json({ error: 'Could not load your sign-ins' });
+  }
+});
+
+// POST /api/auth/sessions/:sid/end (one of yours); POST /api/auth/sessions/end-others (all but this one)
+router.post('/sessions/end-others', auth, async (req, res) => {
+  try {
+    const rows = await prisma.$queryRawUnsafe(`SELECT id FROM "UserSession" WHERE "userId" = $1 AND "endedAt" IS NULL AND id <> $2`, req.user.id, req.sessionId || '');
+    for (const r of rows) await sessions.end(r.id, req.user.name || 'themselves');
+    res.json({ ended: rows.length, ...(await sessions.ofUser(req.user.id, { currentSid: req.sessionId })) });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not sign the others out' });
+  }
+});
+
+router.post('/sessions/:sid/end', auth, async (req, res) => {
+  try {
+    const [s] = await prisma.$queryRawUnsafe(`SELECT id FROM "UserSession" WHERE id = $1 AND "userId" = $2`, req.params.sid, req.user.id);
+    if (!s) return res.status(404).json({ error: 'No such session' });
+    await sessions.end(s.id, req.user.name || 'themselves');
+    res.json(await sessions.ofUser(req.user.id, { currentSid: req.sessionId }));
+  } catch (err) {
+    res.status(500).json({ error: 'Could not sign that session out' });
+  }
+});
+
 // GET /api/auth/me
 router.get('/me', auth, async (req, res) => {
   try {
