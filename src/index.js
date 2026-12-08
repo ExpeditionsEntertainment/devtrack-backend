@@ -54,6 +54,8 @@ app.use('/api/revenue/admin/import', express.json({ limit: '25mb' }));
 
 // A model's names come with its bending parts' anchor/loosen paint (up to 2,000 brush dabs a part).
 app.use('/api/models', express.json({ limit: '5mb' }));
+// A whiteboard's scene is saved whole, and its pictures come as data URLs.
+app.use('/api/whiteboards', express.json({ limit: '8mb' }));
 
 app.use(express.json());
 if (process.env.PROTECT_UPLOADS === 'true') {
@@ -88,6 +90,7 @@ app.use('/api/revenue', require('./routes/revenue'));
 app.use('/api/models', require('./routes/models').pageRouter());
 app.use('/api/devs', require('./routes/devs').pageRouter());
 app.use('/api/board', require('./routes/board').pageRouter());
+app.use('/api/whiteboards', require('./routes/whiteboards').whiteboardRouter());
 app.use('/api/studio-worker', require('./routes/models').workerRouter());
 
 app.get('/api/health', (req, res) => {
