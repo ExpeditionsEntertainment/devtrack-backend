@@ -341,7 +341,9 @@ async function restorePage(user, id, prisma = getPrisma()) {
   const r = await pageRow(id, prisma, { archived: true });
   await need(user, r.spaceId, 'editor', prisma);
   const ids = await subtree(id, prisma);
-  await prisma.$executeRawUnsafe(`UPDATE "PlanPage" SET "archivedAt" = NULL, "archivedBy" = NULL WHERE id = ANY($1::text[]) AND "archivedAt" = $2`, ids, r.archivedAt);
+  // Compared in the database: Postgres keeps microseconds, a JS Date only milliseconds, so a Date sent back never matches.
+  await prisma.$executeRawUnsafe(`UPDATE "PlanPage" SET "archivedAt" = NULL, "archivedBy" = NULL
+    WHERE id = ANY($1::text[]) AND "archivedAt" = (SELECT "archivedAt" FROM "PlanPage" WHERE id = $2)`, ids, id);
   if (r.parentId) {
     const [parent] = await prisma.$queryRawUnsafe(`SELECT "archivedAt" FROM "PlanPage" WHERE id = $1`, r.parentId);
     if (!parent || parent.archivedAt) await prisma.$executeRawUnsafe(`UPDATE "PlanPage" SET "parentId" = NULL WHERE id = $1`, id);
