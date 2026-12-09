@@ -1,0 +1,118 @@
+// The Planning page's API. Open to everyone signed in; each teamspace decides who sees it
+// (see planning.js for the roles).
+//
+//   GET    /spaces                         the teamspaces you can see, with your role
+//   POST   /spaces                         a new one { name, icon, color }: you become its admin
+//   PATCH  /spaces/:id                     { name, icon, color, sort }             (its admins)
+//   DELETE /spaces/:id                     archive it                              (its admins)
+//   GET    /spaces/:id/members             who is in it
+//   PUT    /spaces/:id/members/:userId     add someone or change their role { role } (its admins)
+//   DELETE /spaces/:id/members/:userId     take someone off (or leave it yourself)
+//   GET    /spaces/:id/pages               its pages, without their bodies
+//   POST   /spaces/:id/pages               a new page { parentId, title, icon, doc }
+//   GET    /spaces/:id/trash               its deleted pages
+//   GET    /pages/:id                      one page with its body, path and backlinks
+//   PATCH  /pages/:id                      { title, icon, doc, baseVersion }: 409 if someone saved first
+//   POST   /pages/:id/move                 { parentId, sort }
+//   DELETE /pages/:id                      to the trash, with the pages under it
+//   POST   /pages/:id/restore              back from the trash
+//   GET    /people                         everyone, for picking members
+//   GET    /search?q=                      pages and Assets cards, for the @ menu
+//   GET    /cards?refs=ASS-1,ASS-2         the cards a page mentions, as they are now
+//   GET    /cards/:ref/pages               the pages that mention a card
+//
+// Every change is announced on /api/events as plan.changed { spaceId, pageId, kind }.
+
+const express = require('express');
+const auth = require('../middleware/auth');
+const P = require('../planning');
+
+const who = req => req.user?.name || req.user?.email || null;
+
+function announce(req, spaceId, pageId, kind, version = null) {
+  try {
+    require('../events').broadcast('plan.changed', { spaceId, pageId, kind, version, by: who(req), userId: req.user?.id || null, timestamp: new Date().toISOString() });
+  } catch { /* nobody listening */ }
+}
+
+function planningRouter({ guard = [auth], prisma } = {}) {
+  const router = express.Router();
+  const db = () => prisma || undefined;
+  const wrap = fn => (req, res) => fn(req, res).catch(err => {
+    if (!(err instanceof P.PlanError)) console.error('[Planning]', err);
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'Something went wrong. Nothing was changed.', ...(err.extra || {}) });
+  });
+
+  router.use(express.json({ limit: '3mb' }));
+  router.use(...guard);
+
+  router.get('/spaces', wrap(async (req, res) => res.json(await P.spaces(req.user, db()))));
+  router.post('/spaces', wrap(async (req, res) => {
+    const space = await P.createSpace(req.user, req.body || {}, db());
+    announce(req, space.id, null, 'space');
+    res.status(201).json(space);
+  }));
+  router.patch('/spaces/:id', wrap(async (req, res) => {
+    const space = await P.updateSpace(req.user, req.params.id, req.body || {}, db());
+    announce(req, req.params.id, null, 'space');
+    res.json(space);
+  }));
+  router.delete('/spaces/:id', wrap(async (req, res) => {
+    await P.archiveSpace(req.user, req.params.id, db());
+    announce(req, req.params.id, null, 'space');
+    res.json({ ok: true });
+  }));
+
+  router.get('/spaces/:id/members', wrap(async (req, res) => res.json(await P.members(req.user, req.params.id, db()))));
+  router.put('/spaces/:id/members/:userId', wrap(async (req, res) => {
+    const list = await P.setMember(req.user, req.params.id, req.params.userId, req.body?.role, db());
+    announce(req, req.params.id, null, 'members');
+    res.json(list);
+  }));
+  router.delete('/spaces/:id/members/:userId', wrap(async (req, res) => {
+    await P.removeMember(req.user, req.params.id, req.params.userId, db());
+    announce(req, req.params.id, null, 'members');
+    res.json({ ok: true });
+  }));
+
+  router.get('/spaces/:id/pages', wrap(async (req, res) => res.json(await P.pages(req.user, req.params.id, db()))));
+  router.post('/spaces/:id/pages', wrap(async (req, res) => {
+    const page = await P.createPage(req.user, req.params.id, req.body || {}, db());
+    announce(req, page.spaceId, page.id, 'created', page.version);
+    res.status(201).json(page);
+  }));
+  router.get('/spaces/:id/trash', wrap(async (req, res) => res.json(await P.trash(req.user, req.params.id, db()))));
+
+  router.get('/pages/:id', wrap(async (req, res) => res.json(await P.page(req.user, req.params.id, db()))));
+  router.patch('/pages/:id', wrap(async (req, res) => {
+    const page = await P.updatePage(req.user, req.params.id, req.body || {}, db());
+    if (page.saved) announce(req, page.spaceId, page.id, 'saved', page.version);
+    res.json(page);
+  }));
+  router.post('/pages/:id/move', wrap(async (req, res) => {
+    const page = await P.movePage(req.user, req.params.id, req.body || {}, db());
+    announce(req, page.spaceId, page.id, 'moved', page.version);
+    res.json(page);
+  }));
+  router.delete('/pages/:id', wrap(async (req, res) => {
+    const out = await P.archivePage(req.user, req.params.id, db());
+    announce(req, out.spaceId, req.params.id, 'removed');
+    res.json({ ok: true, ids: out.ids });
+  }));
+  router.post('/pages/:id/restore', wrap(async (req, res) => {
+    const page = await P.restorePage(req.user, req.params.id, db());
+    announce(req, page.spaceId, page.id, 'restored', page.version);
+    res.json(page);
+  }));
+
+  router.get('/people', wrap(async (req, res) => res.json(await P.people(db()))));
+  router.get('/search', wrap(async (req, res) => res.json(await P.search(req.user, req.query.q, db()))));
+  router.get('/cards', wrap(async (req, res) => {
+    const refs = typeof req.query.refs === 'string' && req.query.refs ? req.query.refs.split(',') : [];
+    res.json(await P.cards(req.user, refs, db()));
+  }));
+  router.get('/cards/:ref/pages', wrap(async (req, res) => res.json(await P.backlinks(req.user, 'card', req.params.ref, db()))));
+  return router;
+}
+
+module.exports = { planningRouter };
