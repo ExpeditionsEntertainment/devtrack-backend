@@ -397,10 +397,22 @@ async function restorePage(user, id, prisma = getPrisma()) {
 // ── databases ──
 
 const KINDS = ['page', 'database'];
-const PROP_TYPES = ['text', 'number', 'select', 'multi_select', 'checkbox', 'date', 'url', 'person', 'card'];
+const PROP_TYPES = ['text', 'number', 'select', 'multi_select', 'status', 'checkbox', 'date', 'url', 'person', 'files', 'card'];
+// A Status property's choices each sit in one of three groups, in this order.
+const STATUS_GROUPS = ['todo', 'doing', 'done'];
+const defaultStatusOptions = () => [
+  { id: 'todo', name: 'Not started', color: 'slate', group: 'todo' },
+  { id: 'doing', name: 'In progress', color: 'amber', group: 'doing' },
+  { id: 'done', name: 'Done', color: 'green', group: 'done' },
+];
+// Select and Status both hold one choice's id, so switching between them keeps the values.
+const SAME_VALUES = [['select', 'status']];
+const keepsValues = (a, b) => a === b || SAME_VALUES.some(pair => pair.includes(a) && pair.includes(b));
+// Properties a board can be grouped by.
+const GROUPS_BY = ['select', 'status'];
 const VIEW_TYPES = ['table', 'board', 'gallery'];
 const VIEW_NAMES = { table: 'Table', board: 'Board', gallery: 'Gallery' };
-const DB_LIMITS = { props: 50, options: 100, views: 20, text: 2000, multi: 50 };
+const DB_LIMITS = { props: 50, options: 100, views: 20, text: 2000, multi: 50, files: 20, fileName: 200, upload: 25 * 1024 * 1024 };
 const KEY = /^[A-Za-z0-9_-]{1,40}$/;
 
 /** A new database's Status property, table and board; start: 'gallery' puts a gallery first (the /gallery command). */
@@ -408,11 +420,7 @@ function defaultSchema(start) {
   const gallery = start === 'gallery' ? [{ id: 'gallery', name: 'Gallery', type: 'gallery', groupBy: null, sort: null, hidden: [], cover: 'content' }] : [];
   return {
     titleName: 'Name',
-    properties: [{ id: 'status', name: 'Status', type: 'select', options: [
-      { id: 'todo', name: 'Not started', color: 'slate' },
-      { id: 'doing', name: 'In progress', color: 'amber' },
-      { id: 'done', name: 'Done', color: 'green' },
-    ] }],
+    properties: [{ id: 'status', name: 'Status', type: 'status', options: defaultStatusOptions() }],
     views: [
       ...gallery,
       { id: 'table', name: 'Table', type: 'table', groupBy: null, sort: null, hidden: [] },
@@ -436,8 +444,9 @@ function checkSchema(raw) {
     if (!name) throw new PlanError(400, 'Give each property a name');
     if (!PROP_TYPES.includes(p.type)) throw new PlanError(400, `A property's type must be one of: ${PROP_TYPES.join(', ')}`);
     const out = { id: p.id, name, type: p.type };
-    if (p.type === 'select' || p.type === 'multi_select') {
-      const opts = Array.isArray(p.options) ? p.options : [];
+    if (p.type === 'select' || p.type === 'multi_select' || p.type === 'status') {
+      let opts = Array.isArray(p.options) ? p.options : [];
+      if (p.type === 'status' && !opts.length) opts = defaultStatusOptions();
       if (opts.length > DB_LIMITS.options) throw new PlanError(400, `A property has ${DB_LIMITS.options} options at most`);
       const ids = new Set();
       out.options = opts.map(o => {
@@ -445,8 +454,12 @@ function checkSchema(raw) {
         ids.add(o.id);
         const on = text(o.name, LIMITS.name, 'option name');
         if (!on) throw new PlanError(400, 'Give each option a name');
-        return { id: o.id, name: on, color: COLORS.includes(o.color) ? o.color : 'slate' };
+        const opt = { id: o.id, name: on, color: COLORS.includes(o.color) ? o.color : 'slate' };
+        if (p.type === 'status') opt.group = STATUS_GROUPS.includes(o.group) ? o.group : 'todo';
+        return opt;
       });
+      // A status's choices are kept in their groups' order: to do, then in progress, then done.
+      if (p.type === 'status') out.options.sort((a, b) => STATUS_GROUPS.indexOf(a.group) - STATUS_GROUPS.indexOf(b.group));
     }
     return out;
   });
@@ -458,14 +471,15 @@ function checkSchema(raw) {
     if (!v || !KEY.test(String(v.id || '')) || vseen.has(v.id)) throw new PlanError(400, 'Each view needs its own id');
     vseen.add(v.id);
     if (!VIEW_TYPES.includes(v.type)) throw new PlanError(400, 'A view is a table, a board or a gallery');
-    const groupBy = byId.get(v.groupBy)?.type === 'select' ? v.groupBy : null;
+    const groupBy = GROUPS_BY.includes(byId.get(v.groupBy)?.type) ? v.groupBy : null;
     const sortProp = v.sort?.prop === 'title' || byId.has(v.sort?.prop) ? v.sort.prop : null;
     return {
       id: v.id, name: text(v.name, LIMITS.name, 'view name') || VIEW_NAMES[v.type], type: v.type,
       groupBy, sort: sortProp ? { prop: sortProp, dir: v.sort.dir === 'desc' ? 'desc' : 'asc' } : null,
       hidden: (Array.isArray(v.hidden) ? v.hidden : []).filter(h => byId.has(h)),
       // A gallery card's top: a peek at the row's page (its first image, else its first lines), or nothing.
-      ...(v.type === 'gallery' ? { cover: v.cover === 'none' ? 'none' : 'content' } : {}),
+      // It can also be a Files & media property: the first picture in it.
+      ...(v.type === 'gallery' ? { cover: v.cover === 'none' ? 'none' : byId.get(v.cover)?.type === 'files' ? v.cover : 'content' } : {}),
     };
   });
   return { titleName, properties, views };
@@ -503,7 +517,7 @@ async function checkProps(schema, raw, prisma) {
         out[key] = v;
         break;
       }
-      case 'select': {
+      case 'select': case 'status': {
         if (!(prop.options || []).some(o => o.id === v)) throw bad('that option is not one of its choices');
         out[key] = v;
         break;
@@ -519,6 +533,20 @@ async function checkProps(schema, raw, prisma) {
         const [u] = await prisma.$queryRawUnsafe(`SELECT id FROM "User" WHERE id = $1`, String(v));
         if (!u) throw bad('no such person');
         out[key] = u.id;
+        break;
+      }
+      case 'files': {
+        const list = Array.isArray(v) ? v : [v];
+        if (list.length > DB_LIMITS.files) throw bad(`${DB_LIMITS.files} files at most`);
+        out[key] = list.map(x => {
+          const url = typeof x === 'string' ? x.trim() : typeof x?.url === 'string' ? x.url.trim() : '';
+          if (!/^https?:\/\/\S+$/i.test(url) || url.length > 2000) throw bad('each file needs a web address (https://…)');
+          const name = String((typeof x === 'object' && x?.name) || decodeURIComponent(url.split(/[?#]/)[0].split('/').pop() || '') || 'File').trim().slice(0, DB_LIMITS.fileName) || 'File';
+          const file = { url, name };
+          if (typeof x?.type === 'string' && /^[\w.+-]+\/[\w.+-]+$/.test(x.type)) file.type = x.type.slice(0, 100);
+          if (Number.isFinite(x?.size) && x.size >= 0) file.size = Math.round(x.size);
+          return file;
+        });
         break;
       }
       case 'card': {
@@ -598,7 +626,7 @@ async function updateSchema(user, id, raw, prisma = getPrisma()) {
   const before = json(d.schema) || defaultSchema();
   const next = checkSchema(raw);
   const nextById = new Map(next.properties.map(p => [p.id, p]));
-  const dropped = before.properties.filter(p => nextById.get(p.id)?.type !== p.type).map(p => p.id);
+  const dropped = before.properties.filter(p => !nextById.has(p.id) || !keepsValues(p.type, nextById.get(p.id).type)).map(p => p.id);
   await prisma.$executeRawUnsafe(`UPDATE "PlanPage" SET schema = $1::jsonb, "updatedBy" = $2, "updatedAt" = now() WHERE id = $3`, JSON.stringify(next), user?.name || null, d.id);
   if (dropped.length) {
     await prisma.$executeRawUnsafe(`UPDATE "PlanPage" SET props = props - $1::text[] WHERE "parentId" = $2`, dropped, d.id);
@@ -624,6 +652,29 @@ async function setProps(user, id, raw, prisma = getPrisma()) {
     WHERE id = $4 RETURNING *`, JSON.stringify(keep), clear, user?.name || null, id);
   await saveLinks(id, prisma);
   return { ...pageView(out), props: json(out.props) || {} };
+}
+
+/**
+ * A file for one of a row's Files & media properties, kept in R2's public bucket under the
+ * teamspace and row. Gives back { url, name, type, size } for the page to add to the value.
+ */
+async function uploadFile(user, id, { data, name, type }, prisma = getPrisma(), store = require('./r2')) {
+  await ensureSchema(prisma);
+  const r = await pageRow(id, prisma);
+  await need(user, r.spaceId, 'editor', prisma);
+  if (!(await databaseOf(r, prisma))) throw new PlanError(400, 'Files go on a database\'s rows');
+  if (!Buffer.isBuffer(data) || !data.length) throw new PlanError(400, 'That file is empty');
+  if (data.length > DB_LIMITS.upload) throw new PlanError(413, `Files can be up to ${DB_LIMITS.upload / 1024 / 1024} MB`);
+  if (!store.isConfigured()) throw new PlanError(503, 'File storage is not set up on the server');
+  const clean = String(name || 'file').normalize('NFKC').replace(/[\\/:*?"<>|\x00-\x1f]+/g, ' ').trim().slice(0, DB_LIMITS.fileName) || 'file';
+  const safe = clean.replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '').slice(-80) || 'file';
+  let mime = /^[\w.+-]+\/[\w.+-]+$/.test(String(type || '')) ? String(type).toLowerCase() : 'application/octet-stream';
+  // Never served as a web page from the bucket.
+  if (/html|xml|javascript/.test(mime) && mime !== 'image/svg+xml') mime = 'text/plain';
+  const key = `planning/${r.spaceId}/${r.id}/${newId().slice(0, 12)}-${safe}`;
+  const url = await store.uploadBuffer(data, key, mime);
+  if (!url) throw new PlanError(502, 'The file could not be stored. Try again.');
+  return { url, name: clean, type: mime, size: data.length };
 }
 
 // ── links ──
@@ -720,6 +771,6 @@ module.exports = {
   spaces, createSpace, updateSpace, archiveSpace,
   members, setMember, removeMember, people,
   pages, page, createPage, updatePage, movePage, archivePage, trash, restorePage,
-  PROP_TYPES, defaultSchema, checkSchema, rows, updateSchema, setProps,
+  PROP_TYPES, STATUS_GROUPS, defaultSchema, checkSchema, rows, updateSchema, setProps, uploadFile,
   backlinks, search, cards,
 };

@@ -19,6 +19,7 @@
 //   GET    /pages/:id/rows                 a database's rows with their values (and the cards they point at)
 //   PUT    /pages/:id/schema               a database's properties and views, sent whole
 //   PATCH  /pages/:id/props                some of a row's values { propId: value } (null clears one)
+//   POST   /pages/:id/files                a file for a row's Files & media (raw bytes as application/octet-stream; x-file-name, x-file-type)
 //   GET    /people                         everyone, for picking members
 //   GET    /search?q=                      pages and Assets cards, for the @ menu
 //   GET    /cards?refs=ASS-1,ASS-2         the cards a page mentions, as they are now
@@ -117,6 +118,12 @@ function planningRouter({ guard = [auth], prisma } = {}) {
     const row = await P.setProps(req.user, req.params.id, req.body || {}, db());
     announce(req, row.spaceId, row.id, 'props', row.version, row.parentId);
     res.json(row);
+  }));
+
+  router.post('/pages/:id/files', express.raw({ type: () => true, limit: '26mb' }), wrap(async (req, res) => {
+    let name = 'file';
+    try { name = decodeURIComponent(String(req.headers['x-file-name'] || 'file')); } catch { /* keep 'file' */ }
+    res.status(201).json(await P.uploadFile(req.user, req.params.id, { data: req.body, name, type: req.headers['x-file-type'] || req.headers['content-type'] }, db()));
   }));
 
   router.get('/people', wrap(async (req, res) => res.json(await P.people(db()))));

@@ -320,3 +320,107 @@ test('the database routes', async () => {
     server.close();
   }
 });
+
+test('Status: choices in three groups, a new database starts with one, and Select ↔ Status keeps the values', async () => {
+  const db = await createDb();
+  const s = await P.createSpace(mia, { name: 'Updates' }, db);
+  const fresh = await P.createPage(mia, s.id, { title: 'Bugs', kind: 'database' }, db);
+  const st = fresh.schema.properties[0];
+  assert.equal(st.type, 'status');
+  assert.deepEqual(st.options.map(o => [o.id, o.group]), [['todo', 'todo'], ['doing', 'doing'], ['done', 'done']]);
+  assert.equal(fresh.schema.views.find(v => v.type === 'board').groupBy, 'status', 'a board groups by a Status');
+
+  // Choices are put in their groups' order; a choice without a group is to do.
+  const mixed = await P.updateSchema(mia, fresh.id, { ...fresh.schema, properties: [{ id: 'status', name: 'Status', type: 'status', options: [
+    { id: 'shipped', name: 'Shipped', color: 'green', group: 'done' }, { id: 'wip', name: 'WIP', color: 'amber', group: 'doing' }, { id: 'idea', name: 'Idea' },
+  ] }] }, db);
+  assert.deepEqual(mixed.schema.properties[0].options.map(o => [o.id, o.group]), [['idea', 'todo'], ['wip', 'doing'], ['shipped', 'done']]);
+  // An empty Status gets the usual three.
+  const empty = await P.updateSchema(mia, fresh.id, { ...fresh.schema, properties: [{ id: 'status', name: 'Status', type: 'status' }] }, db);
+  assert.deepEqual(empty.schema.properties[0].options.map(o => o.name), ['Not started', 'In progress', 'Done']);
+
+  const units = await P.createPage(mia, s.id, { title: 'Units', kind: 'database', schema: UNITS }, db);
+  const row = await P.createPage(mia, s.id, { parentId: units.id, title: 'Ember Knight', props: { rarity: 'myth' } }, db);
+  const asStatus = { ...UNITS, properties: UNITS.properties.map(p => (p.id === 'rarity' ? { ...p, type: 'status' } : p)) };
+  const saved = await P.updateSchema(mia, units.id, asStatus, db);
+  assert.deepEqual(saved.schema.properties[0].options.map(o => o.group), ['todo', 'todo']);
+  assert.equal(saved.schema.views.find(v => v.id === 'by').groupBy, 'rarity', 'still grouped by it');
+  assert.deepEqual((await P.page(mia, row.id, db)).props, { rarity: 'myth' }, 'Select to Status keeps the value');
+  assert.deepEqual((await P.setProps(mia, row.id, { rarity: 'leg' }, db)).props, { rarity: 'leg' });
+  await assert.rejects(P.setProps(mia, row.id, { rarity: 'nope' }, db), { status: 400 });
+  await P.updateSchema(mia, units.id, UNITS, db);
+  assert.deepEqual((await P.page(mia, row.id, db)).props, { rarity: 'leg' }, 'and back again');
+});
+
+test('Files & media: a list of files by address, and uploads go to storage under the row', async () => {
+  const db = await createDb();
+  const s = await P.createSpace(mia, { name: 'Updates' }, db);
+  const withFiles = { ...UNITS, properties: [...UNITS.properties, { id: 'art', name: 'Art', type: 'files' }],
+    views: [...UNITS.views, { id: 'g', name: 'Art', type: 'gallery', cover: 'art' }, { id: 'g2', name: 'Bad', type: 'gallery', cover: 'cost' }] };
+  const units = await P.createPage(mia, s.id, { title: 'Units', kind: 'database', schema: withFiles }, db);
+  assert.deepEqual(units.schema.views.slice(2).map(v => v.cover), ['art', 'content'], 'a gallery can show a Files property, not a number');
+  const row = await P.createPage(mia, s.id, { parentId: units.id, title: 'Ember Knight' }, db);
+
+  const r = await P.setProps(mia, row.id, { art: [
+    { url: 'https://cdn.example/ember%20knight.png', type: 'image/png', size: 2048, extra: 'dropped' },
+    'https://cdn.example/sheet.pdf?v=2',
+  ] }, db);
+  assert.deepEqual(r.props.art, [
+    { url: 'https://cdn.example/ember%20knight.png', name: 'ember knight.png', type: 'image/png', size: 2048 },
+    { url: 'https://cdn.example/sheet.pdf?v=2', name: 'sheet.pdf' },
+  ]);
+  for (const bad of [{ art: ['javascript:alert(1)'] }, { art: [{ name: 'no address' }] }, { art: Array.from({ length: 21 }, (_, i) => `https://x.example/${i}.png`) }]) {
+    await assert.rejects(P.setProps(mia, row.id, bad, db), { status: 400 }, JSON.stringify(bad).slice(0, 60));
+  }
+  assert.deepEqual((await P.setProps(mia, row.id, { art: [] }, db)).props.art, undefined, 'an empty list clears it');
+
+  const stored = [];
+  const store = { isConfigured: () => true, uploadBuffer: async (data, key, type) => { stored.push({ key, type, n: data.length }); return `https://media.example/${key}`; } };
+  const up = await P.uploadFile(mia, row.id, { data: Buffer.from('png!'), name: 'Ember Knight (final).png', type: 'image/png' }, db, store);
+  assert.equal(up.name, 'Ember Knight (final).png');
+  assert.equal(up.type, 'image/png');
+  assert.equal(up.size, 4);
+  assert.match(stored[0].key, new RegExp(`^planning/${s.id}/${row.id}/[\\w-]+-Ember-Knight-final-.png$`));
+  assert.equal(up.url, `https://media.example/${stored[0].key}`);
+  // A web page is stored as plain text, so the bucket never serves it as one.
+  assert.equal((await P.uploadFile(mia, row.id, { data: Buffer.from('<p>'), name: 'x.html', type: 'text/html' }, db, store)).type, 'text/plain');
+
+  await assert.rejects(P.uploadFile(leo, row.id, { data: Buffer.from('x'), name: 'x' }, db, store), { status: 404 }, 'not in the teamspace');
+  await P.setMember(mia, s.id, 'u-leo', 'viewer', db);
+  await assert.rejects(P.uploadFile(leo, row.id, { data: Buffer.from('x'), name: 'x' }, db, store), { status: 403 }, 'a viewer');
+  await assert.rejects(P.uploadFile(mia, row.id, { data: Buffer.alloc(0), name: 'x' }, db, store), { status: 400 });
+  await assert.rejects(P.uploadFile(mia, row.id, { data: Buffer.from('x'), name: 'x' }, db, { isConfigured: () => false }), { status: 503 });
+  const plain = await P.createPage(mia, s.id, { title: 'Notes' }, db);
+  await assert.rejects(P.uploadFile(mia, plain.id, { data: Buffer.from('x'), name: 'x' }, db, store), { status: 400 });
+  // Turning Files into Text clears it, as any other change of type does.
+  await P.setProps(mia, row.id, { art: ['https://cdn.example/a.png'] }, db);
+  await P.updateSchema(mia, units.id, { ...withFiles, properties: withFiles.properties.map(p => (p.id === 'art' ? { ...p, type: 'text' } : p)) }, db);
+  assert.equal((await P.page(mia, row.id, db)).props.art, undefined);
+});
+
+test('the upload route takes the raw file and its name', async () => {
+  const db = await createDb();
+  const r2 = require('../src/r2');
+  const was = { isConfigured: r2.isConfigured, uploadBuffer: r2.uploadBuffer };
+  const got = [];
+  r2.isConfigured = () => true;
+  r2.uploadBuffer = async (data, key, type) => { got.push({ text: data.toString(), key, type }); return `https://media.example/${key}`; };
+  const app = express();
+  app.use('/api/plan', planningRouter({ guard: [(req, res, next) => { req.user = mia; next(); }], prisma: db }));
+  const server = app.listen(0);
+  const url = `http://127.0.0.1:${server.address().port}/api/plan`;
+  try {
+    const json = (path, body) => fetch(url + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(r => r.json());
+    const s = await json('/spaces', { name: 'Updates' });
+    const units = await json(`/spaces/${s.id}/pages`, { title: 'Units', kind: 'database' });
+    const row = await json(`/spaces/${s.id}/pages`, { parentId: units.id, title: 'Ember Knight' });
+    const res = await fetch(`${url}/pages/${row.id}/files`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'x-file-type': 'image/png', 'x-file-name': encodeURIComponent('Ëmber art.png') }, body: 'PNGDATA' });
+    assert.equal(res.status, 201);
+    const out = await res.json();
+    assert.deepEqual([out.name, out.type, out.size], ['Ëmber art.png', 'image/png', 7]);
+    assert.equal(got[0].text, 'PNGDATA');
+  } finally {
+    server.close();
+    Object.assign(r2, was);
+  }
+});
