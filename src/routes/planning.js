@@ -9,13 +9,16 @@
 //   PUT    /spaces/:id/members/:userId     add someone or change their role { role } (its admins)
 //   DELETE /spaces/:id/members/:userId     take someone off (or leave it yourself)
 //   GET    /spaces/:id/pages               its pages, without their bodies
-//   POST   /spaces/:id/pages               a new page { parentId, title, icon, doc }
+//   POST   /spaces/:id/pages               a new page { parentId, title, icon, doc, kind: 'page'|'database', props }
 //   GET    /spaces/:id/trash               its deleted pages
 //   GET    /pages/:id                      one page with its body, path and backlinks
 //   PATCH  /pages/:id                      { title, icon, doc, baseVersion }: 409 if someone saved first
 //   POST   /pages/:id/move                 { parentId, sort }
 //   DELETE /pages/:id                      to the trash, with the pages under it
 //   POST   /pages/:id/restore              back from the trash
+//   GET    /pages/:id/rows                 a database's rows with their values (and the cards they point at)
+//   PUT    /pages/:id/schema               a database's properties and views, sent whole
+//   PATCH  /pages/:id/props                some of a row's values { propId: value } (null clears one)
 //   GET    /people                         everyone, for picking members
 //   GET    /search?q=                      pages and Assets cards, for the @ menu
 //   GET    /cards?refs=ASS-1,ASS-2         the cards a page mentions, as they are now
@@ -29,9 +32,9 @@ const P = require('../planning');
 
 const who = req => req.user?.name || req.user?.email || null;
 
-function announce(req, spaceId, pageId, kind, version = null) {
+function announce(req, spaceId, pageId, kind, version = null, parentId = null) {
   try {
-    require('../events').broadcast('plan.changed', { spaceId, pageId, kind, version, by: who(req), userId: req.user?.id || null, timestamp: new Date().toISOString() });
+    require('../events').broadcast('plan.changed', { spaceId, pageId, parentId, kind, version, by: who(req), userId: req.user?.id || null, timestamp: new Date().toISOString() });
   } catch { /* nobody listening */ }
 }
 
@@ -78,7 +81,7 @@ function planningRouter({ guard = [auth], prisma } = {}) {
   router.get('/spaces/:id/pages', wrap(async (req, res) => res.json(await P.pages(req.user, req.params.id, db()))));
   router.post('/spaces/:id/pages', wrap(async (req, res) => {
     const page = await P.createPage(req.user, req.params.id, req.body || {}, db());
-    announce(req, page.spaceId, page.id, 'created', page.version);
+    announce(req, page.spaceId, page.id, 'created', page.version, page.parentId);
     res.status(201).json(page);
   }));
   router.get('/spaces/:id/trash', wrap(async (req, res) => res.json(await P.trash(req.user, req.params.id, db()))));
@@ -86,23 +89,34 @@ function planningRouter({ guard = [auth], prisma } = {}) {
   router.get('/pages/:id', wrap(async (req, res) => res.json(await P.page(req.user, req.params.id, db()))));
   router.patch('/pages/:id', wrap(async (req, res) => {
     const page = await P.updatePage(req.user, req.params.id, req.body || {}, db());
-    if (page.saved) announce(req, page.spaceId, page.id, 'saved', page.version);
+    if (page.saved) announce(req, page.spaceId, page.id, 'saved', page.version, page.parentId);
     res.json(page);
   }));
   router.post('/pages/:id/move', wrap(async (req, res) => {
     const page = await P.movePage(req.user, req.params.id, req.body || {}, db());
-    announce(req, page.spaceId, page.id, 'moved', page.version);
+    announce(req, page.spaceId, page.id, 'moved', page.version, page.parentId);
     res.json(page);
   }));
   router.delete('/pages/:id', wrap(async (req, res) => {
     const out = await P.archivePage(req.user, req.params.id, db());
-    announce(req, out.spaceId, req.params.id, 'removed');
+    announce(req, out.spaceId, req.params.id, 'removed', null, out.parentId);
     res.json({ ok: true, ids: out.ids });
   }));
   router.post('/pages/:id/restore', wrap(async (req, res) => {
     const page = await P.restorePage(req.user, req.params.id, db());
-    announce(req, page.spaceId, page.id, 'restored', page.version);
+    announce(req, page.spaceId, page.id, 'restored', page.version, page.parentId);
     res.json(page);
+  }));
+  router.get('/pages/:id/rows', wrap(async (req, res) => res.json(await P.rows(req.user, req.params.id, db()))));
+  router.put('/pages/:id/schema', wrap(async (req, res) => {
+    const out = await P.updateSchema(req.user, req.params.id, req.body || {}, db());
+    announce(req, out.spaceId, out.id, 'schema');
+    res.json(out);
+  }));
+  router.patch('/pages/:id/props', wrap(async (req, res) => {
+    const row = await P.setProps(req.user, req.params.id, req.body || {}, db());
+    announce(req, row.spaceId, row.id, 'props', row.version, row.parentId);
+    res.json(row);
   }));
 
   router.get('/people', wrap(async (req, res) => res.json(await P.people(db()))));
