@@ -7,13 +7,9 @@ const prisma = new PrismaClient();
 const PAGE_KEYS = ['bugs', 'suggestions', 'expenses', 'admin', 'tasks', 'reports', 'assets', 'revenue'];
 
 async function ensureUserAccessColumn() {
+  // (Until Dec 2026 this also gave every engineer, admin and owner Reports on every call, a one-time
+  // backfill from July that kept undoing Admin unticking it. The backfill had long since run; it's gone.)
   await prisma.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "pageAccess" TEXT[]`);
-  await prisma.$executeRawUnsafe(`
-    UPDATE "User"
-    SET "pageAccess" = array_append(COALESCE("pageAccess", ARRAY[]::text[]), 'reports')
-    WHERE role IN ('owner', 'admin', 'engineer')
-      AND NOT ('reports' = ANY(COALESCE("pageAccess", ARRAY[]::text[])))
-  `);
 }
 
 // GET /api/users - list all engineers
