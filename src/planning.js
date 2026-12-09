@@ -9,6 +9,11 @@
 //              Its body is the editor's own JSON (BlockNote blocks), saved whole.
 //   link       a mention inside a page of another page or of an Assets card (ASS-12), kept
 //              apart so a page can show what links to it
+//   database   a page of kind 'database': a table of rows with named properties (Status,
+//              Rarity, the Assets card...) and views of them (a table, or a board grouped by
+//              a select property). Each row is a page inside it, with its own body, and
+//              keeps its property values in props. A Card property counts as a link, so the
+//              row shows on that card in the Assets board.
 //
 // Saving a page names the version it started from. If someone else saved in between, the
 // save is turned away (409) with their copy, rather than overwriting it.
@@ -44,7 +49,11 @@ async function ensureSchema(prisma = getPrisma()) {
       "archivedAt" TIMESTAMP, "archivedBy" TEXT)`,
     `CREATE TABLE IF NOT EXISTS "PlanLink" (
       "pageId" TEXT NOT NULL, "kind" TEXT NOT NULL, "targetId" TEXT NOT NULL, PRIMARY KEY ("pageId", "kind", "targetId"))`,
+    `ALTER TABLE "PlanPage" ADD COLUMN IF NOT EXISTS "kind" TEXT NOT NULL DEFAULT 'page'`,
+    `ALTER TABLE "PlanPage" ADD COLUMN IF NOT EXISTS "schema" JSONB`,
+    `ALTER TABLE "PlanPage" ADD COLUMN IF NOT EXISTS "props" JSONB NOT NULL DEFAULT '{}'::jsonb`,
     `CREATE INDEX IF NOT EXISTS "PlanPage_space" ON "PlanPage" ("spaceId", "parentId")`,
+    `CREATE INDEX IF NOT EXISTS "PlanPage_parent" ON "PlanPage" ("parentId")`,
     `CREATE INDEX IF NOT EXISTS "PlanSpaceMember_user" ON "PlanSpaceMember" ("userId")`,
     `CREATE INDEX IF NOT EXISTS "PlanLink_target" ON "PlanLink" ("kind", "targetId")`,
   ]) await prisma.$executeRawUnsafe(sql);
@@ -94,7 +103,7 @@ async function spaces(user, prisma = getPrisma()) {
   await ensureSchema(prisma);
   const admin = isSiteAdmin(user);
   const rows = await prisma.$queryRawUnsafe(`SELECT s.*, m.role,
-      (SELECT count(*)::int FROM "PlanPage" p WHERE p."spaceId" = s.id AND p."archivedAt" IS NULL) AS pages,
+      (SELECT count(*)::int FROM "PlanPage" p WHERE p."spaceId" = s.id AND p."archivedAt" IS NULL AND NOT EXISTS (SELECT 1 FROM "PlanPage" d WHERE d.id = p."parentId" AND d.kind = 'database')) AS pages,
       (SELECT count(*)::int FROM "PlanSpaceMember" x WHERE x."spaceId" = s.id) AS members
     FROM "PlanSpace" s LEFT JOIN "PlanSpaceMember" m ON m."spaceId" = s.id AND m."userId" = $1
     WHERE NOT s.archived AND ($2 OR m.role IS NOT NULL)
@@ -188,7 +197,7 @@ async function people(prisma = getPrisma()) {
 // ── pages ──
 
 const pageView = r => ({
-  id: r.id, spaceId: r.spaceId, parentId: r.parentId || null, title: r.title, icon: r.icon || null,
+  id: r.id, spaceId: r.spaceId, parentId: r.parentId || null, kind: r.kind || 'page', title: r.title, icon: r.icon || null,
   sort: Number(r.sort), version: r.version, createdBy: r.createdBy || null, updatedBy: r.updatedBy || null,
   createdAt: r.createdAt, updatedAt: r.updatedAt,
 });
@@ -199,21 +208,40 @@ async function pageRow(id, prisma, { archived = false } = {}) {
   return r;
 }
 
-/** A teamspace's pages, without their bodies, for the sidebar's tree. */
+/** A teamspace's pages, without their bodies, for the sidebar's tree. A database's rows are left out: the database shows them. */
 async function pages(user, spaceId, prisma = getPrisma()) {
   await ensureSchema(prisma);
   const role = await need(user, spaceId, 'viewer', prisma);
-  const rows = await prisma.$queryRawUnsafe(`SELECT id, "spaceId", "parentId", title, icon, sort, version, "createdBy", "updatedBy", "createdAt", "updatedAt"
-    FROM "PlanPage" WHERE "spaceId" = $1 AND "archivedAt" IS NULL ORDER BY sort, "createdAt"`, spaceId);
+  const rows = await prisma.$queryRawUnsafe(`SELECT p.id, p."spaceId", p."parentId", p.kind, p.title, p.icon, p.sort, p.version, p."createdBy", p."updatedBy", p."createdAt", p."updatedAt"
+    FROM "PlanPage" p WHERE p."spaceId" = $1 AND p."archivedAt" IS NULL AND NOT EXISTS (SELECT 1 FROM "PlanPage" d WHERE d.id = p."parentId" AND d.kind = 'database') ORDER BY p.sort, p."createdAt"`, spaceId);
   return { role, pages: rows.map(pageView) };
 }
 
-/** One page with its body, the way down to it, and the pages that link to it. */
+/**
+ * One page with its body, the way down to it, and the pages that link to it. A database
+ * also has its schema; a row also has its values and its database's schema.
+ */
 async function page(user, id, prisma = getPrisma()) {
   await ensureSchema(prisma);
   const r = await pageRow(id, prisma);
   const role = await need(user, r.spaceId, 'viewer', prisma);
-  return { ...pageView(r), doc: json(r.doc), role, path: await pathTo(r, prisma), backlinks: await backlinks(user, 'page', r.id, prisma) };
+  const out = { ...pageView(r), doc: json(r.doc), role, path: await pathTo(r, prisma), backlinks: await backlinks(user, 'page', r.id, prisma) };
+  if (r.kind === 'database') out.schema = json(r.schema) || defaultSchema();
+  const db = await databaseOf(r, prisma);
+  if (db) {
+    out.props = json(r.props) || {};
+    out.database = { id: db.id, title: db.title, icon: db.icon || null, schema: json(db.schema) || defaultSchema() };
+    const refs = cardRefsIn(out.props, out.database.schema);
+    if (refs.length) out.cards = await cards(user, refs, prisma);
+  }
+  return out;
+}
+
+/** The database a page is a row of, or null. */
+async function databaseOf(r, prisma) {
+  if (!r.parentId) return null;
+  const [d] = await prisma.$queryRawUnsafe(`SELECT * FROM "PlanPage" WHERE id = $1 AND kind = 'database'`, r.parentId);
+  return d || null;
 }
 
 async function pathTo(r, prisma) {
@@ -237,20 +265,34 @@ async function depthOf(id, prisma) {
   return d;
 }
 
-async function createPage(user, spaceId, { parentId = null, title = '', icon: ic, doc } = {}, prisma = getPrisma()) {
+/**
+ * A new page, or with kind 'database' a new database (with a Status property and a table
+ * and a board to start from). Made inside a database, it is a row: props are its values.
+ */
+async function createPage(user, spaceId, { parentId = null, title = '', icon: ic, doc, kind = 'page', props, schema } = {}, prisma = getPrisma()) {
   await ensureSchema(prisma);
   await need(user, spaceId, 'editor', prisma);
+  if (!KINDS.includes(kind)) throw new PlanError(400, 'kind must be page or database');
+  let db = null;
   if (parentId) {
     const parent = await pageRow(parentId, prisma);
     if (parent.spaceId !== spaceId) throw new PlanError(400, 'That page is in another teamspace');
     if (await depthOf(parentId, prisma) >= LIMITS.depth) throw new PlanError(400, `Pages go ${LIMITS.depth} deep at most`);
+    if (parent.kind === 'database') {
+      if (kind === 'database') throw new PlanError(400, 'A database can\'t be a row of another database');
+      db = parent;
+    }
   }
+  const values = db ? await checkProps(json(db.schema) || defaultSchema(), props || {}, prisma) : {};
+  if (!db && props && Object.keys(props).length) throw new PlanError(400, 'Only a database\'s rows have properties');
+  const sch = kind === 'database' ? (schema ? checkSchema(schema) : defaultSchema()) : null;
   const body = doc === undefined ? [] : checkDoc(doc);
   const id = newId();
   const [{ next }] = await prisma.$queryRawUnsafe(`SELECT COALESCE(max(sort), 0) + 1 AS next FROM "PlanPage" WHERE "spaceId" = $1 AND "parentId" IS NOT DISTINCT FROM $2`, spaceId, parentId);
-  await prisma.$executeRawUnsafe(`INSERT INTO "PlanPage" (id, "spaceId", "parentId", title, icon, doc, sort, "createdBy", "updatedBy")
-    VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $8)`, id, spaceId, parentId, text(title, LIMITS.title, 'title'), icon(ic), JSON.stringify(body), Number(next), user?.name || null);
-  await saveLinks(id, body, prisma);
+  await prisma.$executeRawUnsafe(`INSERT INTO "PlanPage" (id, "spaceId", "parentId", kind, title, icon, doc, schema, props, sort, "createdBy", "updatedBy")
+    VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11, $11)`, id, spaceId, parentId, kind, text(title, LIMITS.title, 'title'), icon(ic),
+    JSON.stringify(body), sch ? JSON.stringify(sch) : null, JSON.stringify(values), Number(next), user?.name || null);
+  await saveLinks(id, prisma);
   return page(user, id, prisma);
 }
 
@@ -284,7 +326,7 @@ async function updatePage(user, id, { title, icon: ic, doc, baseVersion } = {}, 
   vals.push(user?.name || null, id);
   const [out] = await prisma.$queryRawUnsafe(`UPDATE "PlanPage" SET ${sets.join(', ')}, version = version + 1, "updatedBy" = $${vals.length - 1}, "updatedAt" = now()
     WHERE id = $${vals.length} RETURNING *`, ...vals);
-  if (body) await saveLinks(id, body, prisma);
+  if (body) await saveLinks(id, prisma);
   return { ...pageView(out), saved: true };
 }
 
@@ -296,6 +338,7 @@ async function movePage(user, id, { parentId = null, sort } = {}, prisma = getPr
   if (parentId) {
     const parent = await pageRow(parentId, prisma);
     if (parent.spaceId !== r.spaceId) throw new PlanError(400, 'Pages move within their teamspace');
+    if (parent.kind === 'database' && r.kind === 'database') throw new PlanError(400, 'A database can\'t be a row of another database');
     for (let cur = parent; cur; cur = cur.parentId ? (await prisma.$queryRawUnsafe(`SELECT id, "parentId" FROM "PlanPage" WHERE id = $1`, cur.parentId))[0] : null) {
       if (cur.id === r.id) throw new PlanError(400, 'A page can\'t go inside itself');
     }
@@ -322,7 +365,7 @@ async function archivePage(user, id, prisma = getPrisma()) {
   await need(user, r.spaceId, 'editor', prisma);
   const ids = await subtree(id, prisma);
   await prisma.$executeRawUnsafe(`UPDATE "PlanPage" SET "archivedAt" = now(), "archivedBy" = $1 WHERE id = ANY($2::text[]) AND "archivedAt" IS NULL`, user?.name || null, ids);
-  return { spaceId: r.spaceId, ids };
+  return { spaceId: r.spaceId, parentId: r.parentId || null, ids };
 }
 
 /** A teamspace's trash: the pages deleted on their own (not the ones that went with a parent). */
@@ -351,6 +394,203 @@ async function restorePage(user, id, prisma = getPrisma()) {
   return pageView(await pageRow(id, prisma));
 }
 
+// ── databases ──
+
+const KINDS = ['page', 'database'];
+const PROP_TYPES = ['text', 'number', 'select', 'multi_select', 'checkbox', 'date', 'url', 'person', 'card'];
+const VIEW_TYPES = ['table', 'board'];
+const DB_LIMITS = { props: 50, options: 100, views: 20, text: 2000, multi: 50 };
+const KEY = /^[A-Za-z0-9_-]{1,40}$/;
+
+function defaultSchema() {
+  return {
+    titleName: 'Name',
+    properties: [{ id: 'status', name: 'Status', type: 'select', options: [
+      { id: 'todo', name: 'Not started', color: 'slate' },
+      { id: 'doing', name: 'In progress', color: 'amber' },
+      { id: 'done', name: 'Done', color: 'green' },
+    ] }],
+    views: [
+      { id: 'table', name: 'Table', type: 'table', groupBy: null, sort: null, hidden: [] },
+      { id: 'board', name: 'Board', type: 'board', groupBy: 'status', sort: null, hidden: [] },
+    ],
+  };
+}
+
+/** A database's properties and views, checked and tidied. */
+function checkSchema(raw) {
+  if (!raw || typeof raw !== 'object') throw new PlanError(400, 'schema must be an object');
+  const titleName = text(raw.titleName ?? 'Name', LIMITS.name, 'title column\'s name') || 'Name';
+  const list = Array.isArray(raw.properties) ? raw.properties : [];
+  if (list.length > DB_LIMITS.props) throw new PlanError(400, `A database has ${DB_LIMITS.props} properties at most`);
+  const seen = new Set();
+  const properties = list.map(p => {
+    if (!p || !KEY.test(String(p.id || ''))) throw new PlanError(400, 'Each property needs an id');
+    if (seen.has(p.id)) throw new PlanError(400, 'Two properties have the same id');
+    seen.add(p.id);
+    const name = text(p.name, LIMITS.name, 'property name');
+    if (!name) throw new PlanError(400, 'Give each property a name');
+    if (!PROP_TYPES.includes(p.type)) throw new PlanError(400, `A property's type must be one of: ${PROP_TYPES.join(', ')}`);
+    const out = { id: p.id, name, type: p.type };
+    if (p.type === 'select' || p.type === 'multi_select') {
+      const opts = Array.isArray(p.options) ? p.options : [];
+      if (opts.length > DB_LIMITS.options) throw new PlanError(400, `A property has ${DB_LIMITS.options} options at most`);
+      const ids = new Set();
+      out.options = opts.map(o => {
+        if (!o || !KEY.test(String(o.id || '')) || ids.has(o.id)) throw new PlanError(400, 'Each option needs its own id');
+        ids.add(o.id);
+        const on = text(o.name, LIMITS.name, 'option name');
+        if (!on) throw new PlanError(400, 'Give each option a name');
+        return { id: o.id, name: on, color: COLORS.includes(o.color) ? o.color : 'slate' };
+      });
+    }
+    return out;
+  });
+  const byId = new Map(properties.map(p => [p.id, p]));
+  const rawViews = Array.isArray(raw.views) && raw.views.length ? raw.views : defaultSchema().views;
+  if (rawViews.length > DB_LIMITS.views) throw new PlanError(400, `A database has ${DB_LIMITS.views} views at most`);
+  const vseen = new Set();
+  const views = rawViews.map(v => {
+    if (!v || !KEY.test(String(v.id || '')) || vseen.has(v.id)) throw new PlanError(400, 'Each view needs its own id');
+    vseen.add(v.id);
+    if (!VIEW_TYPES.includes(v.type)) throw new PlanError(400, 'A view is a table or a board');
+    const groupBy = byId.get(v.groupBy)?.type === 'select' ? v.groupBy : null;
+    const sortProp = v.sort?.prop === 'title' || byId.has(v.sort?.prop) ? v.sort.prop : null;
+    return {
+      id: v.id, name: text(v.name, LIMITS.name, 'view name') || (v.type === 'board' ? 'Board' : 'Table'), type: v.type,
+      groupBy, sort: sortProp ? { prop: sortProp, dir: v.sort.dir === 'desc' ? 'desc' : 'asc' } : null,
+      hidden: (Array.isArray(v.hidden) ? v.hidden : []).filter(h => byId.has(h)),
+    };
+  });
+  return { titleName, properties, views };
+}
+
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const CARD = /^[A-Za-z][A-Za-z0-9]{0,9}-\d{1,9}$/;
+
+/** A row's values, checked against its database's properties. null clears a value. */
+async function checkProps(schema, raw, prisma) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new PlanError(400, 'props must be an object');
+  const byId = new Map((schema.properties || []).map(p => [p.id, p]));
+  const out = {};
+  for (const [key, v] of Object.entries(raw)) {
+    const prop = byId.get(key);
+    if (!prop) throw new PlanError(400, 'That property is not in this database (it may have just been deleted)');
+    if (v === null || v === '' || (Array.isArray(v) && !v.length)) { out[key] = null; continue; }
+    const bad = what => new PlanError(400, `${prop.name}: ${what}`);
+    switch (prop.type) {
+      case 'text': case 'url': {
+        if (typeof v !== 'string') throw bad('needs text');
+        if (v.length > DB_LIMITS.text) throw bad(`keep it under ${DB_LIMITS.text} characters`);
+        out[key] = prop.type === 'url' ? v.trim() : v;
+        break;
+      }
+      case 'number': {
+        const n = typeof v === 'number' ? v : Number(String(v).trim());
+        if (!Number.isFinite(n)) throw bad('needs a number');
+        out[key] = n;
+        break;
+      }
+      case 'checkbox': out[key] = v === true || v === 'true'; break;
+      case 'date': {
+        if (typeof v !== 'string' || !DATE.test(v) || Number.isNaN(Date.parse(v))) throw bad('needs a date like 2026-12-31');
+        out[key] = v;
+        break;
+      }
+      case 'select': {
+        if (!(prop.options || []).some(o => o.id === v)) throw bad('that option is not one of its choices');
+        out[key] = v;
+        break;
+      }
+      case 'multi_select': {
+        const list = [...new Set(Array.isArray(v) ? v : [v])];
+        if (list.length > DB_LIMITS.multi) throw bad(`${DB_LIMITS.multi} choices at most`);
+        if (!list.every(x => (prop.options || []).some(o => o.id === x))) throw bad('one of those is not one of its choices');
+        out[key] = list;
+        break;
+      }
+      case 'person': {
+        const [u] = await prisma.$queryRawUnsafe(`SELECT id FROM "User" WHERE id = $1`, String(v));
+        if (!u) throw bad('no such person');
+        out[key] = u.id;
+        break;
+      }
+      case 'card': {
+        if (typeof v !== 'string' || !CARD.test(v.trim())) throw bad('needs an Assets card like ASS-12');
+        out[key] = v.trim().toUpperCase();
+        break;
+      }
+      default: throw bad('unknown type');
+    }
+  }
+  return out;
+}
+
+/** The Assets cards a row's Card properties point at. */
+function cardRefsIn(props, schema) {
+  const out = new Set();
+  for (const p of schema?.properties || []) if (p.type === 'card' && typeof props?.[p.id] === 'string') out.add(props[p.id].toUpperCase());
+  return [...out];
+}
+
+async function databaseRow(id, prisma) {
+  const r = await pageRow(id, prisma);
+  if (r.kind !== 'database') throw new PlanError(400, 'That page is not a database');
+  return r;
+}
+
+/** A database's rows with their values, and the Assets cards they point at as they are now. */
+async function rows(user, id, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const d = await databaseRow(id, prisma);
+  const role = await need(user, d.spaceId, 'viewer', prisma);
+  const schema = json(d.schema) || defaultSchema();
+  const list = await prisma.$queryRawUnsafe(`SELECT id, "spaceId", "parentId", kind, title, icon, sort, version, props, "createdBy", "updatedBy", "createdAt", "updatedAt"
+    FROM "PlanPage" WHERE "parentId" = $1 AND "archivedAt" IS NULL ORDER BY sort, "createdAt" LIMIT 2000`, d.id);
+  const out = list.map(r => ({ ...pageView(r), props: json(r.props) || {} }));
+  const refs = [...new Set(out.flatMap(r => cardRefsIn(r.props, schema)))];
+  return { role, schema, rows: out, cards: refs.length ? await cards(user, refs, prisma) : [] };
+}
+
+/**
+ * A database's properties and views, sent whole. A property that is deleted, or whose type
+ * changes, has its values cleared from every row: they would no longer mean anything.
+ */
+async function updateSchema(user, id, raw, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const d = await databaseRow(id, prisma);
+  await need(user, d.spaceId, 'editor', prisma);
+  const before = json(d.schema) || defaultSchema();
+  const next = checkSchema(raw);
+  const nextById = new Map(next.properties.map(p => [p.id, p]));
+  const dropped = before.properties.filter(p => nextById.get(p.id)?.type !== p.type).map(p => p.id);
+  await prisma.$executeRawUnsafe(`UPDATE "PlanPage" SET schema = $1::jsonb, "updatedBy" = $2, "updatedAt" = now() WHERE id = $3`, JSON.stringify(next), user?.name || null, d.id);
+  if (dropped.length) {
+    await prisma.$executeRawUnsafe(`UPDATE "PlanPage" SET props = props - $1::text[] WHERE "parentId" = $2`, dropped, d.id);
+    if (before.properties.some(p => p.type === 'card' && dropped.includes(p.id))) {
+      const list = await prisma.$queryRawUnsafe(`SELECT id FROM "PlanPage" WHERE "parentId" = $1`, d.id);
+      for (const r of list) await saveLinks(r.id, prisma);
+    }
+  }
+  return { id: d.id, spaceId: d.spaceId, schema: next };
+}
+
+/** Some of a row's values; the others are left as they are. */
+async function setProps(user, id, raw, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const r = await pageRow(id, prisma);
+  await need(user, r.spaceId, 'editor', prisma);
+  const db = await databaseOf(r, prisma);
+  if (!db) throw new PlanError(400, 'Only a database\'s rows have properties');
+  const values = await checkProps(json(db.schema) || defaultSchema(), raw, prisma);
+  const keep = Object.fromEntries(Object.entries(values).filter(([, v]) => v !== null));
+  const clear = Object.keys(values).filter(k => values[k] === null);
+  const [out] = await prisma.$queryRawUnsafe(`UPDATE "PlanPage" SET props = (props || $1::jsonb) - $2::text[], "updatedBy" = $3, "updatedAt" = now()
+    WHERE id = $4 RETURNING *`, JSON.stringify(keep), clear, user?.name || null, id);
+  await saveLinks(id, prisma);
+  return { ...pageView(out), props: json(out.props) || {} };
+}
+
 // ── links ──
 
 /**
@@ -370,9 +610,15 @@ function linksIn(doc) {
   return [...found.values()];
 }
 
-async function saveLinks(pageId, doc, prisma) {
+/** A page's links: the mentions in its body, and the cards in its Card properties when it is a row. */
+async function saveLinks(pageId, prisma) {
+  const [r] = await prisma.$queryRawUnsafe(`SELECT p.doc, p.props, d.schema FROM "PlanPage" p
+    LEFT JOIN "PlanPage" d ON d.id = p."parentId" AND d.kind = 'database' WHERE p.id = $1`, pageId);
+  if (!r) return;
+  const found = linksIn(json(r.doc));
+  if (r.schema) for (const ref of cardRefsIn(json(r.props) || {}, json(r.schema))) found.push(['card', ref]);
   await prisma.$executeRawUnsafe(`DELETE FROM "PlanLink" WHERE "pageId" = $1`, pageId);
-  for (const [kind, targetId] of linksIn(doc)) {
+  for (const [kind, targetId] of found) {
     await prisma.$executeRawUnsafe(`INSERT INTO "PlanLink" ("pageId", kind, "targetId") VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, pageId, kind, targetId);
   }
 }
@@ -438,5 +684,6 @@ module.exports = {
   spaces, createSpace, updateSpace, archiveSpace,
   members, setMember, removeMember, people,
   pages, page, createPage, updatePage, movePage, archivePage, trash, restorePage,
+  PROP_TYPES, defaultSchema, checkSchema, rows, updateSchema, setProps,
   backlinks, search, cards,
 };
