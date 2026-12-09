@@ -400,11 +400,9 @@ test('Files & media: a list of files by address, and uploads go to storage under
 
 test('the upload route takes the raw file and its name', async () => {
   const db = await createDb();
-  const r2 = require('../src/r2');
-  const was = { isConfigured: r2.isConfigured, uploadBuffer: r2.uploadBuffer };
-  const got = [];
-  r2.isConfigured = () => true;
-  r2.uploadBuffer = async (data, key, type) => { got.push({ text: data.toString(), key, type }); return `https://media.example/${key}`; };
+  const bucket = require('../src/bucket');
+  const mem = require('./helpers/memory-bucket').memoryBucket();
+  bucket.useStore(mem);
   const app = express();
   app.use('/api/plan', planningRouter({ guard: [(req, res, next) => { req.user = mia; next(); }], prisma: db }));
   const server = app.listen(0);
@@ -418,9 +416,12 @@ test('the upload route takes the raw file and its name', async () => {
     assert.equal(res.status, 201);
     const out = await res.json();
     assert.deepEqual([out.name, out.type, out.size], ['Ëmber art.png', 'image/png', 7]);
-    assert.equal(got[0].text, 'PNGDATA');
+    const [[key, file]] = [...mem.files];
+    assert.equal(file.data.toString(), 'PNGDATA');
+    assert.equal(file.type, 'image/png');
+    assert.equal(out.url, bucket.urlFor(key), 'opened through /files');
   } finally {
     server.close();
-    Object.assign(r2, was);
+    bucket.useStore(null);
   }
 });

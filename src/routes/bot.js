@@ -4,7 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const axios = require('axios');
 const { PrismaClient } = require('@prisma/client');
-const { uploadBuffer, uploadFile } = require('../r2');
+const { uploadBuffer, uploadFile } = require('../bucket');
 const { maybeAlertQueueBacklog, alertQaReview } = require('../server-alerts');
 const { broadcast } = require('../events');
 const devTags = require('../dev-tags');
@@ -123,7 +123,7 @@ function botAuth(req, res, next) {
   next();
 }
 
-// Download a Discord CDN attachment, upload to R2, return URLs
+// Download a Discord CDN attachment, keep a copy in the bucket, return URLs
 async function processAttachment(att) {
   const { url: discordUrl, filename, contentType } = att;
   const reportedSize = Number(att.size || 0);
@@ -167,7 +167,7 @@ async function processAttachment(att) {
     }
     const buffer = Buffer.from(response.data);
 
-    // Try to upload to R2
+    // Keep a copy in the bucket
     primaryUrl = await uploadBuffer(buffer, key, contentType);
 
     // Also save locally as fallback
@@ -176,7 +176,7 @@ async function processAttachment(att) {
     fs.writeFileSync(localPath, buffer);
 
     if (!primaryUrl) {
-      // R2 not configured — use local path
+      // No bucket set up: use the local path
       primaryUrl = `/uploads/${localFname}`;
     }
   } catch (err) {

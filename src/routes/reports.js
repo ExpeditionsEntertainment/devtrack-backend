@@ -12,7 +12,7 @@ const { broadcast } = require('../events');
 const testerQa = require('../tester-qa');
 const testerPay = require('../tester-pay');
 const reportTickets = require('../report-tickets');
-const r2 = require('../r2');
+const r2 = require('../bucket');
 const devTags = require('../dev-tags');
 
 const prisma = new PrismaClient();
@@ -141,7 +141,7 @@ function removeLocal(files) {
   for (const f of files || []) fs.unlink(f.path, () => {});
 }
 
-// Uploads proof files to R2 so Discord and the history log can link to them.
+// Uploads proof files to the bucket so Discord and the history log can link to them.
 async function storeProof(reportId, files) {
   const proof = [];
   for (const f of files) {

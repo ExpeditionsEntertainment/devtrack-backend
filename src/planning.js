@@ -655,10 +655,10 @@ async function setProps(user, id, raw, prisma = getPrisma()) {
 }
 
 /**
- * A file for one of a row's Files & media properties, kept in R2's public bucket under the
+ * A file for one of a row's Files & media properties, kept in the bucket (see bucket.js) under the
  * teamspace and row. Gives back { url, name, type, size } for the page to add to the value.
  */
-async function uploadFile(user, id, { data, name, type }, prisma = getPrisma(), store = require('./r2')) {
+async function uploadFile(user, id, { data, name, type }, prisma = getPrisma(), store = require('./bucket')) {
   await ensureSchema(prisma);
   const r = await pageRow(id, prisma);
   await need(user, r.spaceId, 'editor', prisma);
@@ -765,8 +765,31 @@ async function cards(user, refs, prisma = getPrisma()) {
   } catch { return []; }
 }
 
+// Uploaded files nothing uses any more: their row is gone, or the file was taken off it (and it's
+// over a day old, so one just uploaded and not saved yet stays). Run by the daily cleanup (storage.js).
+async function sweepFiles(prisma = getPrisma(), now = new Date(), store = require('./bucket')) {
+  if (!store.isConfigured()) return { removed: 0, bytes: 0 };
+  await ensureSchema(prisma);
+  const files = await store.list('planning/');
+  const rowIds = [...new Set(files.map(f => f.key.split('/')[2]).filter(Boolean))];
+  const rows = new Map();
+  for (let i = 0; i < rowIds.length; i += 500) {
+    const part = rowIds.slice(i, i + 500);
+    for (const r of await prisma.$queryRawUnsafe(`SELECT id, props::text AS props FROM "PlanPage" WHERE id = ANY($1::text[])`, part)) rows.set(r.id, r.props);
+  }
+  const old = files.filter(f => {
+    const props = rows.get(f.key.split('/')[2]);
+    if (props == null) return true;
+    if (f.at && now - f.at < 86400000) return false;
+    // By its key, not its whole address, so a change of address never makes every file look unused.
+    return !props.includes(f.key.split('/').map(encodeURIComponent).join('/'));
+  });
+  await store.remove(old.map(f => f.key));
+  return { removed: old.length, bytes: old.reduce((n, f) => n + f.size, 0) };
+}
+
 module.exports = {
-  peekOf,
+  peekOf, sweepFiles,
   PlanError, LIMITS, ROLES, COLORS, ensureSchema, roleIn, linksIn,
   spaces, createSpace, updateSpace, archiveSpace,
   members, setMember, removeMember, people,

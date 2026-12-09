@@ -55,6 +55,7 @@
 
 const { getPrisma, newId } = require('../assets/db');
 const blender = require('./blender');
+const blobs = require('../blobs');
 
 const PRIMARY = ['Head', 'Torso', 'Right Arm', 'Left Arm', 'Right Leg', 'Left Leg'];
 const SECONDARY = PRIMARY.map(p => `${p} Accessory`);
@@ -128,6 +129,8 @@ async function ensureSchema(prisma = getPrisma()) {
     '"rbxmQueuedAt" TIMESTAMP', '"rbxmAt" TIMESTAMP']) {
     await prisma.$executeRawUnsafe(`ALTER TABLE "ModelFile" ADD COLUMN IF NOT EXISTS ${col}`);
   }
+  // The files themselves are moved out to the bucket (blobs.js).
+  await blobs.ensureSchema(prisma, ['ModelFile', 'ModelTexture']);
   ready.add(prisma);
 }
 
@@ -250,10 +253,10 @@ function startConvert(id, prisma = getPrisma(), inspect = blender.inspect) {
   converting.add(id);
   (async () => {
     try {
-      const [row] = await prisma.$queryRawUnsafe(`SELECT "blend", format, parts, assignments, labels, "doubleSided", rigs, splits FROM "ModelFile" WHERE id = $1`, id);
+      const [row] = await prisma.$queryRawUnsafe(`SELECT "blend", "stored", format, parts, assignments, labels, "doubleSided", rigs, splits FROM "ModelFile" WHERE id = $1`, id);
       if (!row) return;
       const splits = json(row.splits) || [];
-      const got = await inspect(Buffer.from(row.blend), row.format || 'blend', splits);
+      const got = await inspect(await blobs.load(row, 'blend'), row.format || 'blend', splits);
       const { glb, parts, blender: version } = got;
       let names;
       if (json(row.parts)) {
@@ -383,10 +386,11 @@ async function get(id, prisma = getPrisma(), inspect) {
 
 async function file(id, column, prisma = getPrisma()) {
   await ensureSchema(prisma);
-  const [row] = await prisma.$queryRawUnsafe(`SELECT name, "${column}" AS data FROM "ModelFile" WHERE id = $1`, id);
+  const [row] = await prisma.$queryRawUnsafe(`SELECT name, "${column}", "stored" FROM "ModelFile" WHERE id = $1`, id);
   if (!row) throw new ModelError(404, 'No such model');
-  if (!row.data) throw new ModelError(409, 'Not ready yet');
-  return { name: row.name, data: Buffer.from(row.data) };
+  const data = await blobs.load(row, column);
+  if (!data) throw new ModelError(409, 'Not ready yet');
+  return { name: row.name, data };
 }
 
 async function setAssignments(id, assignments, prisma = getPrisma(), labels, doubleSided, rigs) {
@@ -594,11 +598,11 @@ async function accessoryExport(unitId, prisma) {
     } else {
       if (a.file?.status !== 'ready') throw new ModelError(409, `The accessory ${a.name} is not ready yet`);
       if (!a.placement) throw new ModelError(409, `Position ${a.name} on the unit first (Position on the page)`);
-      const [m] = await prisma.$queryRawUnsafe(`SELECT blend, format, parts, assignments FROM "ModelFile" WHERE id = $1`, a.accessoryId);
+      const [m] = await prisma.$queryRawUnsafe(`SELECT blend, "stored", format, parts, assignments FROM "ModelFile" WHERE id = $1`, a.accessoryId);
       const left = json(m.assignments) || {};
       meshes = (json(m.parts) || []).filter(p => left[p.name] !== DROP && p.verts > 0).map(p => p.name);
       if (!meshes.length) throw new ModelError(409, `The accessory ${a.name} has no meshes to add`);
-      forBlender.push({ prefix, data: Buffer.from(m.blend), format: m.format || 'blend', meshes, matrix: a.placement.matrix, handle: a.placement.handle });
+      forBlender.push({ prefix, data: await blobs.load(m, 'blend'), format: m.format || 'blend', meshes, matrix: a.placement.matrix, handle: a.placement.handle });
     }
     forStudio.push({ name: a.name, spot: a.spot, limb: a.limb, handle: `${prefix} Handle`, meshes: Object.fromEntries(meshes.map(n => [`${prefix} ${n}`, n])), doubleSided: a.doubleSided });
   }
@@ -662,9 +666,10 @@ function startEditedConvert(id, prisma = getPrisma(), inspect = blender.inspect)
   convertingEdited.add(id);
   (async () => {
     try {
-      const [row] = await prisma.$queryRawUnsafe(`SELECT "editedBlend" FROM "ModelFile" WHERE id = $1`, id);
-      if (!row?.editedBlend) return;
-      const got = await inspect(Buffer.from(row.editedBlend), 'blend');
+      const [row] = await prisma.$queryRawUnsafe(`SELECT "editedBlend", "stored" FROM "ModelFile" WHERE id = $1`, id);
+      const edited = await blobs.load(row, 'editedBlend');
+      if (!edited) return;
+      const got = await inspect(edited, 'blend');
       const info = { config: got.config || null, skinned: got.skinned || [], armatures: got.armatures || 0, bones: got.bones || 0, parts: (got.parts || []).length };
       await prisma.$executeRawUnsafe(`UPDATE "ModelFile" SET "editedStatus" = 'ready', "editedError" = NULL, "editedGlb" = $2, "editedInfo" = $3::jsonb WHERE id = $1`,
         id, got.glb, JSON.stringify(info));
@@ -684,7 +689,7 @@ async function uploadEdited(id, data, by, prisma = getPrisma(), inspect) {
   if (!data?.length || !(data.subarray(0, 7).toString('latin1') === 'BLENDER' || head === '28b52ffd' || head?.startsWith('1f8b'))) {
     throw new ModelError(400, 'That is not a .blend file');
   }
-  await prisma.$executeRawUnsafe(`UPDATE "ModelFile" SET "editedBlend" = $2, "editedGlb" = NULL, "editedInfo" = NULL, "editedStatus" = 'converting',
+  await prisma.$executeRawUnsafe(`UPDATE "ModelFile" SET "editedBlend" = $2, ${blobs.clear('editedGlb')}, "editedInfo" = NULL, "editedStatus" = 'converting',
     "editedError" = NULL, "editedAt" = now(), "editedBy" = $3 WHERE id = $1`, id, data, by || null);
   startEditedConvert(id, prisma, inspect);
   return (await get(id, prisma, inspect)).edited;
@@ -692,7 +697,7 @@ async function uploadEdited(id, data, by, prisma = getPrisma(), inspect) {
 
 async function removeEdited(id, prisma = getPrisma()) {
   await ensureSchema(prisma);
-  await prisma.$executeRawUnsafe(`UPDATE "ModelFile" SET "editedBlend" = NULL, "editedGlb" = NULL, "editedInfo" = NULL, "editedStatus" = NULL,
+  await prisma.$executeRawUnsafe(`UPDATE "ModelFile" SET ${blobs.clear('editedBlend', 'editedGlb')}, "editedInfo" = NULL, "editedStatus" = NULL,
     "editedError" = NULL, "editedAt" = NULL, "editedBy" = NULL WHERE id = $1`, id);
 }
 
@@ -752,9 +757,10 @@ async function claimStudio(prisma = getPrisma()) {
 
 async function studioFbx(id, prisma = getPrisma()) {
   await ensureSchema(prisma);
-  const [row] = await prisma.$queryRawUnsafe(`SELECT "studioFbxName" AS name, "studioFbx" AS data FROM "ModelFile" WHERE id = $1`, id);
-  if (!row?.data) throw new ModelError(404, 'No FBX for Studio on that model');
-  return { name: row.name, data: Buffer.from(row.data) };
+  const [row] = await prisma.$queryRawUnsafe(`SELECT "studioFbxName" AS name, "studioFbx", "stored" FROM "ModelFile" WHERE id = $1`, id);
+  const data = await blobs.load(row, 'studioFbx');
+  if (!data) throw new ModelError(404, 'No FBX for Studio on that model');
+  return { name: row.name, data };
 }
 
 async function reportStudio(id, { status, assetId, error, result } = {}, prisma = getPrisma()) {
@@ -795,9 +801,9 @@ async function setRbxmPost(id, post, prisma = getPrisma()) {
 
 async function rbxmFile(id, prisma = getPrisma()) {
   await ensureSchema(prisma);
-  const [row] = await prisma.$queryRawUnsafe(`SELECT "rbxmUnit" AS unit, rbxm FROM "ModelFile" WHERE id = $1 AND rbxm IS NOT NULL`, id);
+  const [row] = await prisma.$queryRawUnsafe(`SELECT "rbxmUnit" AS unit, rbxm, "stored" FROM "ModelFile" WHERE id = $1 AND ${blobs.present('rbxm')}`, id);
   if (!row) throw new ModelError(404, 'No .rbxm saved for that model yet');
-  return { name: `${row.unit}.rbxm`, data: Buffer.from(row.rbxm) };
+  return { name: `${row.unit}.rbxm`, data: await blobs.load(row, 'rbxm') };
 }
 
 // ── textures uploaded for parts ──
@@ -814,7 +820,7 @@ const textureMime = buf => {
 };
 
 async function texturesOf(modelId, prisma) {
-  const rows = await prisma.$queryRawUnsafe(`SELECT id, part, "fileName", mime, octet_length(data)::int AS size, by, "createdAt"
+  const rows = await prisma.$queryRawUnsafe(`SELECT id, part, "fileName", mime, ${blobs.sizeOf('data')}::int AS size, by, "createdAt"
     FROM "ModelTexture" WHERE "modelId" = $1 ORDER BY part`, modelId);
   return rows.map(r => ({ id: r.id, part: r.part, fileName: r.fileName, mime: r.mime, size: r.size, by: r.by, at: r.createdAt }));
 }
@@ -835,9 +841,9 @@ async function setTexture(modelId, part, data, { fileName, by } = {}, prisma = g
 
 async function texture(modelId, textureId, prisma = getPrisma()) {
   await ensureSchema(prisma);
-  const [row] = await prisma.$queryRawUnsafe(`SELECT "fileName", mime, data FROM "ModelTexture" WHERE id = $1 AND "modelId" = $2`, textureId, modelId);
+  const [row] = await prisma.$queryRawUnsafe(`SELECT "fileName", mime, data, "stored" FROM "ModelTexture" WHERE id = $1 AND "modelId" = $2`, textureId, modelId);
   if (!row) throw new ModelError(404, 'No such texture');
-  return { name: row.fileName, mime: row.mime, data: Buffer.from(row.data) };
+  return { name: row.fileName, mime: row.mime, data: await blobs.load(row, 'data') };
 }
 
 async function removeTexture(modelId, textureId, prisma = getPrisma()) {
@@ -856,8 +862,9 @@ async function carryTextures(prisma, modelId, names, made) {
     if (has.has(r.part)) continue;
     const sides = (made[r.part] || []).filter(p => has.has(p) && !taken.has(p));
     for (const p of sides) {
-      await prisma.$executeRawUnsafe(`INSERT INTO "ModelTexture" (id, "modelId", part, "fileName", mime, data, by)
-        SELECT $1, "modelId", $2, "fileName", mime, data, by FROM "ModelTexture" WHERE id = $3`, newId(), p, r.id);
+      // Both sides point at the same file (the bucket's copy is only deleted once no row points at it).
+      await prisma.$executeRawUnsafe(`INSERT INTO "ModelTexture" (id, "modelId", part, "fileName", mime, data, "stored", by)
+        SELECT $1, "modelId", $2, "fileName", mime, data, "stored", by FROM "ModelTexture" WHERE id = $3`, newId(), p, r.id);
       taken.add(p);
     }
     const whole = r.part.match(/^(.*) \d+$/)?.[1];
@@ -873,9 +880,9 @@ async function carryTextures(prisma, modelId, names, made) {
 // What Blender needs to put the textures on: each image as data, and the part by the name it has in the file
 // Blender opens (an edited .blend already has the final names).
 async function textureExport(modelId, prisma, nameOf = n => n) {
-  const rows = await prisma.$queryRawUnsafe(`SELECT part, "fileName", mime, data FROM "ModelTexture" WHERE "modelId" = $1 ORDER BY part`, modelId);
-  return rows.map(r => ({ part: nameOf(r.part), name: r.fileName || `${r.part}.${r.mime === 'image/png' ? 'png' : 'jpg'}`,
-    format: r.mime === 'image/png' ? 'png' : 'jpg', data: Buffer.from(r.data) }));
+  const rows = await prisma.$queryRawUnsafe(`SELECT part, "fileName", mime, data, "stored" FROM "ModelTexture" WHERE "modelId" = $1 ORDER BY part`, modelId);
+  return Promise.all(rows.map(async r => ({ part: nameOf(r.part), name: r.fileName || `${r.part}.${r.mime === 'image/png' ? 'png' : 'jpg'}`,
+    format: r.mime === 'image/png' ? 'png' : 'jpg', data: await blobs.load(r, 'data') })));
 }
 
 async function remove(id, prisma = getPrisma()) {

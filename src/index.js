@@ -68,6 +68,9 @@ if (process.env.PROTECT_UPLOADS === 'true') {
   app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 }
 
+// Files kept in the bucket: /files/<key> opens a short-lived signed link to it (see bucket.js).
+app.use('/files', require('./bucket').filesRoute());
+
 // Requests turned away (401/403/429) go in the owner's Access tab (see access-log.js).
 app.use('/api', require('./access-log').middleware);
 app.use('/api/access', require('./routes/access'));
@@ -97,6 +100,7 @@ app.use('/api/board', require('./routes/board').pageRouter());
 app.use('/api/whiteboards', require('./routes/whiteboards').whiteboardRouter());
 app.use('/api/plan', require('./routes/planning').planningRouter());
 app.use('/api/feature-requests', require('./routes/feature-requests').featureRequestRouter());
+app.use('/api/storage', require('./routes/storage').storageRouter());
 app.use('/api/studio-worker', require('./routes/models').workerRouter());
 
 app.get('/api/health', (req, res) => {
@@ -137,5 +141,5 @@ require('./models/blender').prefetch();
 require('./board/board').start();
 require('./board/triage').start();
 
-// Once a day: images from Discord, Studio FBXs and posted .rbxm files that aren't needed any more.
+// Files in the database are moved to the bucket; once a day, what the storage rules say can go is cleared.
 require('./storage').start();

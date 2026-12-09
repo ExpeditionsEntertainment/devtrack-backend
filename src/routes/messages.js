@@ -3,7 +3,7 @@ const crypto = require('crypto');
 const path = require('path');
 const axios = require('axios');
 const { PrismaClient } = require('@prisma/client');
-const { uploadBuffer } = require('../r2');
+const { uploadBuffer } = require('../bucket');
 const auth = require('../middleware/auth');
 
 const prisma = new PrismaClient();
@@ -41,7 +41,7 @@ async function ensureDiscordId() {
 }
 
 // Discord attachment links expire after about a day, and die with the post if it is deleted,
-// so a copy of each is kept in R2 and the message points at that instead.
+// so a copy of each is kept in the bucket and the message points at that instead.
 const MAX_MIRROR_BYTES = Number(process.env.MAX_REMOTE_ATTACHMENT_BYTES || 125 * 1024 * 1024);
 const isDiscordCdn = url => /^https:\/\/(cdn\.discordapp\.com|media\.discordapp\.net)\//.test(url);
 

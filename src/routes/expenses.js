@@ -5,13 +5,12 @@ const fs = require('fs');
 const crypto = require('crypto');
 const { PrismaClient } = require('@prisma/client');
 const auth = require('../middleware/auth');
-const { uploadPrivateFile, getPrivateObject, deletePrivateObject, isPrivateConfigured } = require('../r2');
+const { uploadPrivateFile, getPrivateObject, deletePrivateObject, isPrivateConfigured } = require('../bucket');
 
 const prisma = new PrismaClient();
 const receiptsDir = path.join(__dirname, '../../uploads/expense-receipts');
 if (!fs.existsSync(receiptsDir)) fs.mkdirSync(receiptsDir, { recursive: true });
 let schemaReady;
-const EXPENSE_R2_BUCKET = process.env.EXPENSE_R2_BUCKET_NAME || process.env.R2_EXPENSE_BUCKET_NAME;
 
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, receiptsDir),
@@ -134,25 +133,27 @@ function receiptKey(file) {
   return `expense-receipts/${new Date().getFullYear()}/${Date.now()}-${Math.round(Math.random() * 1e9)}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
 }
 
+// Receipts in the bucket are kept as bucket://private/<key>; r2://<bucket>/<key> is from before
+// the move to Railway, and is read from the same place (the move copied them under private/).
 function isR2Path(value) {
-  return typeof value === 'string' && value.startsWith('r2://');
+  return typeof value === 'string' && (value.startsWith('bucket://') || value.startsWith('r2://'));
 }
 
 function r2KeyFromPath(value) {
-  return value.replace(/^r2:\/\/[^/]+\//, '');
+  return value.startsWith('bucket://') ? value.slice('bucket://'.length) : value.replace(/^r2:\/\/[^/]+\//, '');
 }
 
 async function persistReceiptFiles(files) {
-  const useR2 = isPrivateConfigured(EXPENSE_R2_BUCKET);
+  const useR2 = isPrivateConfigured();
   const receipts = [];
 
   for (const file of files || []) {
     let storedPath = file.path;
     if (useR2) {
       const key = receiptKey(file);
-      const uploadedKey = await uploadPrivateFile(file.path, key, file.mimetype, EXPENSE_R2_BUCKET);
+      const uploadedKey = await uploadPrivateFile(file.path, key, file.mimetype);
       if (uploadedKey) {
-        storedPath = `r2://${EXPENSE_R2_BUCKET}/${uploadedKey}`;
+        storedPath = `bucket://${uploadedKey}`;
         fs.promises.unlink(file.path).catch(() => {});
       }
     }
@@ -170,7 +171,7 @@ async function persistReceiptFiles(files) {
 
 async function removeReceiptFile(receipt) {
   if (isR2Path(receipt.path)) {
-    await deletePrivateObject(r2KeyFromPath(receipt.path), EXPENSE_R2_BUCKET);
+    await deletePrivateObject(r2KeyFromPath(receipt.path));
     return;
   }
   await fs.promises.unlink(receipt.path).catch(() => {});
@@ -178,11 +179,11 @@ async function removeReceiptFile(receipt) {
 
 async function sendReceiptFile(res, receipt) {
   if (isR2Path(receipt.path)) {
-    const object = await getPrivateObject(r2KeyFromPath(receipt.path), EXPENSE_R2_BUCKET);
-    if (!object?.Body) return res.status(404).json({ error: 'Receipt file not found' });
-    res.setHeader('Content-Type', receipt.mimetype || object.ContentType || 'application/octet-stream');
+    const object = await getPrivateObject(r2KeyFromPath(receipt.path));
+    if (!object?.data) return res.status(404).json({ error: 'Receipt file not found' });
+    res.setHeader('Content-Type', receipt.mimetype || 'application/octet-stream');
     res.setHeader('Content-Disposition', `attachment; filename="${receipt.filename.replace(/"/g, '')}"`);
-    return object.Body.pipe(res);
+    return res.send(object.data);
   }
   return res.download(receipt.path, receipt.filename);
 }
