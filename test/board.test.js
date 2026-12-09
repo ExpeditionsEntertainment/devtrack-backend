@@ -470,3 +470,26 @@ test('a task moves under another on its card, and back out', async () => {
   const dio = (await B.board(prisma, NOW)).cards.find(c => c.id === card.id);
   assert.deepEqual(dio.tasks.map(t => [t.name, t.subtasks.map(s => s.name)]), [['Mesh', ['Texture']], ['Shiny Mesh', ['Shiny Texture']]]);
 });
+
+test('subtasks keep the order they are dragged into; new and moved-in ones go at the end', async () => {
+  const { prisma } = await setup();
+  const card = await B.createCard({ name: 'Eve', tasks: [{ name: 'Icons', subtasks: ['Equipment', 'Evo Item', 'Title'] }, { name: 'Extra', subtasks: ['Banner'] }] }, 'Alex', prisma);
+  const subsOf = async name => (await B.board(prisma, NOW)).cards.find(c => c.id === card.id).tasks.find(t => t.name === name).subtasks;
+  const icons = (await B.board(prisma, NOW)).cards.find(c => c.id === card.id).tasks.find(t => t.name === 'Icons');
+  const ref = n => icons.subtasks.find(s => s.name === n).identifier;
+
+  await B.orderSubtasks(icons.identifier, [ref('Title'), ref('Equipment'), ref('Evo Item')], prisma);
+  assert.deepEqual((await subsOf('Icons')).map(s => s.name), ['Title', 'Equipment', 'Evo Item']);
+  // Done no longer sinks to the bottom once the order is set by hand.
+  await B.setStatus(ref('Title'), 'done', null, 'Alex', prisma);
+  assert.deepEqual((await subsOf('Icons')).map(s => s.name), ['Title', 'Equipment', 'Evo Item']);
+
+  await B.addTask(card.id, { name: 'Lobby', parentId: icons.id }, 'Alex', prisma);
+  const banner = (await subsOf('Extra'))[0];
+  await B.moveTask(banner.identifier, icons.identifier, 'Alex', prisma);
+  assert.deepEqual((await subsOf('Icons')).slice(0, 3).map(s => s.name), ['Title', 'Equipment', 'Evo Item'], 'new ones after');
+
+  await assert.rejects(B.orderSubtasks(icons.identifier, [ref('Title')], prisma), /each of Icons's 5 subtasks once/);
+  await assert.rejects(B.orderSubtasks(icons.identifier, [ref('Title'), ref('Title'), ref('Equipment'), ref('Evo Item'), banner.identifier], prisma), /once/);
+  await assert.rejects(B.orderSubtasks(icons.identifier, 'nope', prisma), /new order/);
+});

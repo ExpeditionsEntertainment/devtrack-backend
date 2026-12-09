@@ -48,6 +48,8 @@ const RANK = { blocked: 0, untasked: 1, in_progress: 2, done: 3 };
 // within each, the template's order.
 const byBoardOrder = (a, b) => RANK[a.status] - RANK[b.status] || orderOf(a.name) - orderOf(b.name)
   || a.name.localeCompare(b.name) || String(a.createdAt).localeCompare(String(b.createdAt));
+// Subtasks: once someone has dragged them into an order, that order (new ones go at the end); until then, the board's.
+const bySubtaskOrder = (a, b) => (a.position ?? Infinity) - (b.position ?? Infinity) || byBoardOrder(a, b);
 
 class BoardError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -94,6 +96,8 @@ async function ensureSchema(prisma = getPrisma()) {
   for (const sql of tables) await prisma.$executeRawUnsafe(sql);
   // What a Misc. card is ("Mount", "Pet", "Map"...), added after the table was.
   await prisma.$executeRawUnsafe(`ALTER TABLE "BoardCard" ADD COLUMN IF NOT EXISTS "category" TEXT`);
+  // A subtask's place under its task, once they've been put in order by hand (null until then).
+  await prisma.$executeRawUnsafe(`ALTER TABLE "BoardCardTask" ADD COLUMN IF NOT EXISTS "position" INTEGER`);
   ready.add(prisma);
 }
 
@@ -325,7 +329,8 @@ async function board(prisma = getPrisma(), now = new Date()) {
       images: imgsOf.get(t.id) || [], notes: notes.get(t.id)?.text || '', deliveries: sent,
       blocked: t.status === 'blocked' ? blockOf(blocks.get(t.id), t, now) : null,
     };
-    if (depth === 1) out.subtasks = (kids.get(t.id) || []).map(s => item(s, 2)).sort(byBoardOrder);
+    if (depth === 2) out.position = t.position ?? null;
+    if (depth === 1) out.subtasks = (kids.get(t.id) || []).map(s => item(s, 2)).sort(bySubtaskOrder);
     return out;
   };
 
@@ -533,7 +538,22 @@ async function moveTask(ref, parentRef, by, prisma = getPrisma()) {
     if (n) throw new BoardError(400, `${t.name} has subtasks of its own: move them first`);
     parentId = p.id;
   }
-  await prisma.$executeRawUnsafe(`UPDATE "BoardCardTask" SET "parentId" = $2, "updatedAt" = now() WHERE id = $1`, t.id, parentId);
+  // Under a new task it goes at the end of that task's order.
+  await prisma.$executeRawUnsafe(`UPDATE "BoardCardTask" SET "parentId" = $2, position = NULL, "updatedAt" = now() WHERE id = $1`, t.id, parentId);
+  return findTask(t.id, prisma);
+}
+
+// Put a task's subtasks in this order (their identifiers or ids, every one of them, once).
+async function orderSubtasks(ref, order, prisma = getPrisma()) {
+  const t = await findTask(ref, prisma);
+  if (!Array.isArray(order)) throw new BoardError(400, 'Send the subtasks in their new order');
+  const kids = await prisma.$queryRawUnsafe(`SELECT id, identifier FROM "BoardCardTask" WHERE "parentId" = $1`, t.id);
+  const idOfRef = new Map(kids.flatMap(k => [[k.id, k.id], [k.identifier.toUpperCase(), k.id]]));
+  const ids = order.map(r => idOfRef.get(String(r)) || idOfRef.get(String(r).toUpperCase()));
+  if (ids.length !== kids.length || ids.some(id => !id) || new Set(ids).size !== kids.length) {
+    throw new BoardError(400, `Send each of ${t.name}'s ${kids.length} subtasks once`);
+  }
+  for (const [i, id] of ids.entries()) await prisma.$executeRawUnsafe(`UPDATE "BoardCardTask" SET position = $2 WHERE id = $1`, id, i);
   return findTask(t.id, prisma);
 }
 
@@ -706,6 +726,6 @@ module.exports = {
   ensureSchema, settings, setSettings, getMeta, setMeta, start, board, roster, findTask, findCard, idOf,
   setStatus, renameTask, addTask, removeTask, createCard, updateCard, archiveCard,
   createUpdate, renameUpdate, removeUpdate, deliver, removeDelivery, deliveriesOf, history, search, tasksOf, working,
-  addImage, useImage, image, removeImage, imageUrl, setNotes, addActivity, nextIdentifier, moveTask,
+  addImage, useImage, image, removeImage, imageUrl, setNotes, addActivity, nextIdentifier, moveTask, orderSubtasks,
   BoardError, DEFAULTS, UNIT_TEMPLATE, STATUSES, byBoardOrder, orderOf,
 };
