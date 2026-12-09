@@ -65,6 +65,11 @@ function pageRouter() {
     if (!t) throw new B.BoardError(400, 'Send a status, a name or a parentId');
     res.json({ ok: true, identifier: t.identifier, name: t.name, status: t.status });
   }));
+  // A task's subtasks in a new order: { order: [identifiers] }, every subtask once.
+  router.put('/items/:ref/subtasks/order', wrap(async (req, res) => {
+    const t = await B.orderSubtasks(req.params.ref, req.body?.order);
+    res.json({ ok: true, identifier: t.identifier });
+  }));
   router.delete('/items/:ref', wrap(async (req, res) => { const r = await B.removeTask(req.params.ref); nudgeDots(); res.json(r); }));
   router.delete('/deliveries/:id', wrap(async (req, res) => { await B.removeDelivery(req.params.id); res.json({ ok: true }); }));
 
