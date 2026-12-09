@@ -247,6 +247,31 @@ test('a Card property links the row to the card, both ways', async () => {
   assert.deepEqual(await P.backlinks(mia, 'card', 'ASS-7', db), []);
 });
 
+test('a gallery view, and each row’s peek: its first image, else its first lines', async () => {
+  const db = await createDb();
+  const s = await P.createSpace(mia, { name: 'Updates' }, db);
+  const gallery = { ...UNITS, views: [{ id: 'g', name: '', type: 'gallery' }, { id: 'g2', name: 'Plain', type: 'gallery', cover: 'none' }] };
+  const units = await P.createPage(mia, s.id, { title: 'Units', kind: 'database', schema: gallery }, db);
+  assert.deepEqual(units.schema.views.map(v => [v.type, v.name, v.cover]), [['gallery', 'Gallery', 'content'], ['gallery', 'Plain', 'none']]);
+  const img = { id: 'i1', type: 'image', props: { url: 'https://cdn.example/femto.png' }, content: [], children: [] };
+  const check = (text, checked) => ({ id: text, type: 'checkListItem', props: { checked }, content: [{ type: 'text', text, styles: {} }], children: [] });
+  await P.createPage(mia, s.id, { parentId: units.id, title: 'Femto', doc: [para({ type: 'text', text: 'Lore', styles: {} }), img] }, db);
+  await P.createPage(mia, s.id, { parentId: units.id, title: 'Kafka', doc: [check('Model', true), check('VFX', false)] }, db);
+  await P.createPage(mia, s.id, { parentId: units.id, title: 'Empty' }, db);
+  const out = await P.rows(mia, units.id, db);
+  assert.deepEqual(out.rows.map(r => [r.title, r.peek]), [
+    ['Femto', { image: 'https://cdn.example/femto.png' }],
+    ['Kafka', { lines: [{ type: 'checkListItem', text: 'Model', checked: true }, { type: 'checkListItem', text: 'VFX', checked: false }] }],
+    ['Empty', null],
+  ]);
+  assert.equal(out.rows[0].doc, undefined, 'the rows list does not carry whole pages');
+  await assert.rejects(P.updateSchema(mia, units.id, { ...gallery, views: [{ id: 'x', type: 'calendar' }] }, db), { status: 400 });
+  // /gallery makes a database that opens on a gallery, with the usual Status, table and board behind it.
+  const made = await P.createPage(mia, s.id, { title: '', kind: 'database', start: 'gallery' }, db);
+  assert.deepEqual(made.schema.views.map(v => v.type), ['gallery', 'table', 'board']);
+  assert.deepEqual(made.schema.properties.map(p => p.name), ['Status']);
+});
+
 test('deleting a property, or changing its type, clears its values', async () => {
   const db = await createDb();
   const s = await P.createSpace(mia, { name: 'Updates' }, db);
