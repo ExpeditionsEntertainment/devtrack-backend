@@ -18,6 +18,7 @@
 // ("ASS-40"), and new ones carry on the same numbering.
 
 const crypto = require('crypto');
+const blobs = require('../blobs');
 const { getPrisma, newId } = require('../assets/db');
 const devs = require('../devs');
 
@@ -94,6 +95,8 @@ async function ensureSchema(prisma = getPrisma()) {
     `CREATE INDEX IF NOT EXISTS "BoardBlock_task" ON "BoardBlock" ("taskId", "at")`,
   ];
   for (const sql of tables) await prisma.$executeRawUnsafe(sql);
+  // Images are moved out to the bucket (blobs.js).
+  await blobs.ensureSchema(prisma, ['BoardImage']);
   // What a Misc. card is ("Mount", "Pet", "Map"...), added after the table was.
   await prisma.$executeRawUnsafe(`ALTER TABLE "BoardCard" ADD COLUMN IF NOT EXISTS "category" TEXT`);
   // A subtask's place under its task, once they've been put in order by hand (null until then).
@@ -229,18 +232,18 @@ async function addImage({ issueId, kind = 'ref', data, width, height, caption, s
 async function useImage(id, issueId, kind = 'ref', by, prisma = getPrisma()) {
   await ensureSchema(prisma);
   if (!['base', 'ref'].includes(kind)) throw new BoardError(400, 'kind must be base or ref');
-  const [row] = await prisma.$queryRawUnsafe(`SELECT data, width, height, caption, "sourceUrl" FROM "BoardImage" WHERE id = $1`, id);
+  const [row] = await prisma.$queryRawUnsafe(`SELECT data, "stored", width, height, caption, "sourceUrl" FROM "BoardImage" WHERE id = $1`, id);
   if (!row) throw new BoardError(404, 'No such image');
-  return addImage({ issueId, kind, data: Buffer.from(row.data), width: row.width, height: row.height, caption: row.caption, sourceUrl: row.sourceUrl, by }, prisma);
+  return addImage({ issueId, kind, data: await blobs.load(row, 'data'), width: row.width, height: row.height, caption: row.caption, sourceUrl: row.sourceUrl, by }, prisma);
 }
 
 async function image(id, sig, prisma = getPrisma()) {
   await ensureSchema(prisma);
   const a = Buffer.from(String(sig || '')), b = Buffer.from(SIGN(id));
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) throw new BoardError(403, 'Bad image link');
-  const [row] = await prisma.$queryRawUnsafe(`SELECT mime, data FROM "BoardImage" WHERE id = $1`, id);
+  const [row] = await prisma.$queryRawUnsafe(`SELECT mime, data, "stored" FROM "BoardImage" WHERE id = $1`, id);
   if (!row) throw new BoardError(404, 'No such image');
-  return { mime: row.mime, data: Buffer.from(row.data) };
+  return { mime: row.mime, data: await blobs.load(row, 'data') };
 }
 
 async function removeImage(id, prisma = getPrisma()) {
