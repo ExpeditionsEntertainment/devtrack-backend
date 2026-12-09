@@ -58,6 +58,8 @@ app.use('/api/models', express.json({ limit: '5mb' }));
 app.use('/api/whiteboards', express.json({ limit: '8mb' }));
 // A Planning page's body is saved whole.
 app.use('/api/plan', express.json({ limit: '3mb' }));
+// Feature requests carry a few pictures.
+app.use('/api/feature-requests', express.json({ limit: '16mb' }));
 
 app.use(express.json());
 if (process.env.PROTECT_UPLOADS === 'true') {
@@ -94,6 +96,7 @@ app.use('/api/devs', require('./routes/devs').pageRouter());
 app.use('/api/board', require('./routes/board').pageRouter());
 app.use('/api/whiteboards', require('./routes/whiteboards').whiteboardRouter());
 app.use('/api/plan', require('./routes/planning').planningRouter());
+app.use('/api/feature-requests', require('./routes/feature-requests').featureRequestRouter());
 app.use('/api/studio-worker', require('./routes/models').workerRouter());
 
 app.get('/api/health', (req, res) => {
