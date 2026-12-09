@@ -269,7 +269,7 @@ async function depthOf(id, prisma) {
  * A new page, or with kind 'database' a new database (with a Status property and a table
  * and a board to start from). Made inside a database, it is a row: props are its values.
  */
-async function createPage(user, spaceId, { parentId = null, title = '', icon: ic, doc, kind = 'page', props, schema } = {}, prisma = getPrisma()) {
+async function createPage(user, spaceId, { parentId = null, title = '', icon: ic, doc, kind = 'page', props, schema, start } = {}, prisma = getPrisma()) {
   await ensureSchema(prisma);
   await need(user, spaceId, 'editor', prisma);
   if (!KINDS.includes(kind)) throw new PlanError(400, 'kind must be page or database');
@@ -285,7 +285,7 @@ async function createPage(user, spaceId, { parentId = null, title = '', icon: ic
   }
   const values = db ? await checkProps(json(db.schema) || defaultSchema(), props || {}, prisma) : {};
   if (!db && props && Object.keys(props).length) throw new PlanError(400, 'Only a database\'s rows have properties');
-  const sch = kind === 'database' ? (schema ? checkSchema(schema) : defaultSchema()) : null;
+  const sch = kind === 'database' ? (schema ? checkSchema(schema) : defaultSchema(start)) : null;
   const body = doc === undefined ? [] : checkDoc(doc);
   const id = newId();
   const [{ next }] = await prisma.$queryRawUnsafe(`SELECT COALESCE(max(sort), 0) + 1 AS next FROM "PlanPage" WHERE "spaceId" = $1 AND "parentId" IS NOT DISTINCT FROM $2`, spaceId, parentId);
@@ -398,11 +398,14 @@ async function restorePage(user, id, prisma = getPrisma()) {
 
 const KINDS = ['page', 'database'];
 const PROP_TYPES = ['text', 'number', 'select', 'multi_select', 'checkbox', 'date', 'url', 'person', 'card'];
-const VIEW_TYPES = ['table', 'board'];
+const VIEW_TYPES = ['table', 'board', 'gallery'];
+const VIEW_NAMES = { table: 'Table', board: 'Board', gallery: 'Gallery' };
 const DB_LIMITS = { props: 50, options: 100, views: 20, text: 2000, multi: 50 };
 const KEY = /^[A-Za-z0-9_-]{1,40}$/;
 
-function defaultSchema() {
+/** A new database's Status property, table and board; start: 'gallery' puts a gallery first (the /gallery command). */
+function defaultSchema(start) {
+  const gallery = start === 'gallery' ? [{ id: 'gallery', name: 'Gallery', type: 'gallery', groupBy: null, sort: null, hidden: [], cover: 'content' }] : [];
   return {
     titleName: 'Name',
     properties: [{ id: 'status', name: 'Status', type: 'select', options: [
@@ -411,6 +414,7 @@ function defaultSchema() {
       { id: 'done', name: 'Done', color: 'green' },
     ] }],
     views: [
+      ...gallery,
       { id: 'table', name: 'Table', type: 'table', groupBy: null, sort: null, hidden: [] },
       { id: 'board', name: 'Board', type: 'board', groupBy: 'status', sort: null, hidden: [] },
     ],
@@ -453,13 +457,15 @@ function checkSchema(raw) {
   const views = rawViews.map(v => {
     if (!v || !KEY.test(String(v.id || '')) || vseen.has(v.id)) throw new PlanError(400, 'Each view needs its own id');
     vseen.add(v.id);
-    if (!VIEW_TYPES.includes(v.type)) throw new PlanError(400, 'A view is a table or a board');
+    if (!VIEW_TYPES.includes(v.type)) throw new PlanError(400, 'A view is a table, a board or a gallery');
     const groupBy = byId.get(v.groupBy)?.type === 'select' ? v.groupBy : null;
     const sortProp = v.sort?.prop === 'title' || byId.has(v.sort?.prop) ? v.sort.prop : null;
     return {
-      id: v.id, name: text(v.name, LIMITS.name, 'view name') || (v.type === 'board' ? 'Board' : 'Table'), type: v.type,
+      id: v.id, name: text(v.name, LIMITS.name, 'view name') || VIEW_NAMES[v.type], type: v.type,
       groupBy, sort: sortProp ? { prop: sortProp, dir: v.sort.dir === 'desc' ? 'desc' : 'asc' } : null,
       hidden: (Array.isArray(v.hidden) ? v.hidden : []).filter(h => byId.has(h)),
+      // A gallery card's top: a peek at the row's page (its first image, else its first lines), or nothing.
+      ...(v.type === 'gallery' ? { cover: v.cover === 'none' ? 'none' : 'content' } : {}),
     };
   });
   return { titleName, properties, views };
@@ -539,15 +545,44 @@ async function databaseRow(id, prisma) {
   return r;
 }
 
+const PEEK = { lines: 8, chars: 140 };
+const PEEK_TYPES = new Set(['paragraph', 'heading', 'bulletListItem', 'numberedListItem', 'checkListItem', 'quote', 'codeBlock']);
+
+/**
+ * What a gallery card shows of a row's page: the first image's address, else its first few
+ * lines (type, words, ticked) so the card can draw a small copy of the page. null when empty.
+ */
+function peekOf(doc) {
+  if (!Array.isArray(doc)) return null;
+  const lines = [];
+  let image = null;
+  const walk = (blocks, depth) => {
+    for (const b of blocks || []) {
+      if (image) return;
+      if (b?.type === 'image' && typeof b.props?.url === 'string' && /^https?:\/\//i.test(b.props.url)) { image = b.props.url.slice(0, 2000); return; }
+      if (lines.length < PEEK.lines && PEEK_TYPES.has(b?.type)) {
+        const words = (Array.isArray(b.content) ? b.content : []).map(c => (typeof c?.text === 'string' ? c.text : c?.props?.title || c?.props?.name || '')).join('').trim();
+        if (words || b.type === 'checkListItem') {
+          lines.push({ type: b.type, text: words.slice(0, PEEK.chars), ...(b.type === 'checkListItem' ? { checked: !!b.props?.checked } : {}), ...(b.type === 'heading' ? { level: Number(b.props?.level) || 1 } : {}), ...(depth ? { depth: Math.min(depth, 3) } : {}) });
+        }
+      }
+      if (Array.isArray(b?.children) && b.children.length) walk(b.children, depth + 1);
+    }
+  };
+  walk(doc, 0);
+  if (image) return { image };
+  return lines.length ? { lines } : null;
+}
+
 /** A database's rows with their values, and the Assets cards they point at as they are now. */
 async function rows(user, id, prisma = getPrisma()) {
   await ensureSchema(prisma);
   const d = await databaseRow(id, prisma);
   const role = await need(user, d.spaceId, 'viewer', prisma);
   const schema = json(d.schema) || defaultSchema();
-  const list = await prisma.$queryRawUnsafe(`SELECT id, "spaceId", "parentId", kind, title, icon, sort, version, props, "createdBy", "updatedBy", "createdAt", "updatedAt"
+  const list = await prisma.$queryRawUnsafe(`SELECT id, "spaceId", "parentId", kind, title, icon, sort, version, props, doc, "createdBy", "updatedBy", "createdAt", "updatedAt"
     FROM "PlanPage" WHERE "parentId" = $1 AND "archivedAt" IS NULL ORDER BY sort, "createdAt" LIMIT 2000`, d.id);
-  const out = list.map(r => ({ ...pageView(r), props: json(r.props) || {} }));
+  const out = list.map(r => ({ ...pageView(r), props: json(r.props) || {}, peek: peekOf(json(r.doc)) }));
   const refs = [...new Set(out.flatMap(r => cardRefsIn(r.props, schema)))];
   return { role, schema, rows: out, cards: refs.length ? await cards(user, refs, prisma) : [] };
 }
@@ -680,6 +715,7 @@ async function cards(user, refs, prisma = getPrisma()) {
 }
 
 module.exports = {
+  peekOf,
   PlanError, LIMITS, ROLES, COLORS, ensureSchema, roleIn, linksIn,
   spaces, createSpace, updateSpace, archiveSpace,
   members, setMember, removeMember, people,
