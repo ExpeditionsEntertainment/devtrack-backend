@@ -111,6 +111,18 @@ test('deleting a page takes its children to the trash, and restoring brings them
   assert.deepEqual((await P.pages(mia, s.id, db)).pages.map(p => p.title).sort(), ['A', 'B', 'C']);
 });
 
+test('restoring works when the deleted time has microseconds (as on the real database)', async () => {
+  const db = await createDb();
+  const s = await P.createSpace(mia, { name: 'Updates' }, db);
+  const a = await P.createPage(mia, s.id, { title: 'A' }, db);
+  await P.createPage(mia, s.id, { parentId: a.id, title: 'B' }, db);
+  await P.archivePage(mia, a.id, db);
+  await db.$executeRawUnsafe(`UPDATE "PlanPage" SET "archivedAt" = '2026-12-08 10:00:00.123456' WHERE "archivedAt" IS NOT NULL`);
+  await P.restorePage(mia, a.id, db);
+  assert.deepEqual((await P.pages(mia, s.id, db)).pages.map(p => p.title).sort(), ['A', 'B']);
+  assert.equal((await P.trash(mia, s.id, db)).length, 0);
+});
+
 test('mentions of pages and cards are kept as links, and shown only to people who can see them', async () => {
   const db = await createDb();
   const s = await P.createSpace(mia, { name: 'Updates' }, db);
