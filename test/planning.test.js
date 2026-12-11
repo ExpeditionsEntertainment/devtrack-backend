@@ -425,3 +425,87 @@ test('the upload route takes the raw file and its name', async () => {
     bucket.useStore(null);
   }
 });
+
+async function unitsWith(db, properties) {
+  const s = await P.createSpace(mia, { name: 'Art' }, db);
+  const d = await P.createPage(mia, s.id, { title: 'Units', kind: 'database' }, db);
+  const { schema } = await P.updateSchema(mia, d.id, { ...d.schema, properties }, db);
+  return { s, d, schema };
+}
+
+test('duplicating a row copies its values, body, icon and cover, right after the original', async () => {
+  const db = await createDb();
+  const { s, d } = await unitsWith(db, [{ id: 'cost', name: 'Cost', type: 'number' }]);
+  const doc = [para({ type: 'text', text: 'Kit', styles: {} }), { type: 'image', props: { url: 'https://x.example/a.png' } }];
+  const a = await P.createPage(mia, s.id, { parentId: d.id, title: 'Ember', icon: '🔥', doc, props: { cost: 5 } }, db);
+  await P.createPage(mia, s.id, { parentId: d.id, title: 'Frost' }, db);
+  await P.updatePage(mia, a.id, { cover: 'https://x.example/a.png' }, db);
+  const copy = await P.duplicatePage(mia, a.id, db);
+  assert.notEqual(copy.id, a.id);
+  assert.deepEqual([copy.title, copy.icon, copy.cover, copy.props], ['Ember (copy)', '🔥', 'https://x.example/a.png', { cost: 5 }]);
+  assert.deepEqual(copy.doc, doc);
+  assert.deepEqual((await P.rows(mia, d.id, db)).rows.map(r => r.title), ['Ember', 'Ember (copy)', 'Frost']);
+  await P.duplicatePage(mia, a.id, db);
+  assert.equal((await P.rows(mia, d.id, db)).rows[3].title, 'Frost');
+  // Changing the copy leaves the original alone, and a long name still fits.
+  await P.setProps(mia, copy.id, { cost: 9 }, db);
+  assert.equal((await P.page(mia, a.id, db)).props.cost, 5);
+  await P.updatePage(mia, a.id, { title: 'x'.repeat(200) }, db);
+  assert.equal((await P.duplicatePage(mia, a.id, db)).title.length, 200);
+  await assert.rejects(P.duplicatePage(mia, d.id, db), { status: 400 });
+  await P.setMember(mia, s.id, 'u-leo', 'viewer', db);
+  await assert.rejects(P.duplicatePage(leo, a.id, db), { status: 403 });
+  await assert.rejects(P.duplicatePage(ivy, a.id, db), { status: 404 });
+});
+
+test('the picture chosen for a card is its peek while it is on the page, nested ones too', async () => {
+  const db = await createDb();
+  const { s, d } = await unitsWith(db, []);
+  const pic = n => ({ type: 'image', props: { url: `https://x.example/${n}.png` }, children: [] });
+  const r = await P.createPage(mia, s.id, { parentId: d.id, title: 'Ember', doc: [pic('one'), { type: 'toggleListItem', content: [], children: [pic('two')] }, pic('three')] }, db);
+  const peek = async () => (await P.rows(mia, d.id, db)).rows[0].peek;
+  assert.deepEqual(await peek(), { image: 'https://x.example/one.png' });
+  await P.updatePage(mia, r.id, { cover: 'https://x.example/two.png' }, db);
+  assert.deepEqual(await peek(), { image: 'https://x.example/two.png' });
+  await P.updatePage(mia, r.id, { doc: [pic('one'), pic('three')] }, db);
+  assert.deepEqual(await peek(), { image: 'https://x.example/one.png' }, 'taken off the page: back to the first');
+  await P.updatePage(mia, r.id, { cover: null }, db);
+  assert.equal((await P.page(mia, r.id, db)).cover, null);
+  await assert.rejects(P.updatePage(mia, r.id, { cover: 'javascript:alert(1)' }, db), { status: 400 });
+});
+
+test('choices: reordering keeps every value, deleting one clears it from every row, and the new colours are kept', async () => {
+  const db = await createDb();
+  const opt = (id, color = 'blue') => ({ id, name: id.toUpperCase(), color });
+  const { s, d, schema } = await unitsWith(db, [
+    { id: 'rarity', name: 'Rarity', type: 'select', options: [opt('a', 'brown'), opt('b', 'default'), opt('c', 'plaid')] },
+    { id: 'tags', name: 'Tags', type: 'multi_select', options: [opt('a'), opt('b'), opt('c')] },
+  ]);
+  assert.deepEqual(schema.properties[0].options.map(o => o.color), ['brown', 'default', 'slate']);
+  const add = (title, props) => P.createPage(mia, s.id, { parentId: d.id, title, props }, db);
+  await add('1', { rarity: 'a', tags: ['c', 'a'] });
+  await add('2', { rarity: 'b', tags: ['a'] });
+  await add('3', {});
+  const values = async () => (await P.rows(mia, d.id, db)).rows.map(r => r.props);
+  const before = await values();
+  const withOptions = fn => ({ ...schema, properties: schema.properties.map(p => ({ ...p, options: fn(p.options) })) });
+  const out = await P.updateSchema(mia, d.id, withOptions(o => [...o].reverse()), db);
+  assert.deepEqual(out.schema.properties[1].options.map(o => o.id), ['c', 'b', 'a']);
+  assert.deepEqual(await values(), before);
+  await P.updateSchema(mia, d.id, withOptions(o => o.filter(x => x.id !== 'a')), db);
+  assert.deepEqual(await values(), [{ tags: ['c'] }, { rarity: 'b' }, {}]);
+});
+
+test('the duplicate route makes the copy', async () => {
+  const db = await createDb();
+  const { s, d } = await unitsWith(db, []);
+  const r = await P.createPage(mia, s.id, { parentId: d.id, title: 'Ember' }, db);
+  const app = express();
+  app.use('/api/plan', planningRouter({ prisma: db, guard: [(req, _res, next) => { req.user = mia; next(); }] }));
+  const server = app.listen(0);
+  try {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/plan/pages/${r.id}/duplicate`, { method: 'POST' });
+    assert.equal(res.status, 201);
+    assert.equal((await res.json()).title, 'Ember (copy)');
+  } finally { server.close(); }
+});

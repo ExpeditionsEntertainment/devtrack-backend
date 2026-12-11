@@ -12,7 +12,8 @@
 //   POST   /spaces/:id/pages               a new page { parentId, title, icon, doc, kind: 'page'|'database', props }
 //   GET    /spaces/:id/trash               its deleted pages
 //   GET    /pages/:id                      one page with its body, path and backlinks
-//   PATCH  /pages/:id                      { title, icon, doc, baseVersion }: 409 if someone saved first
+//   PATCH  /pages/:id                      { title, icon, cover, doc, baseVersion }: 409 if someone saved first
+//   POST   /pages/:id/duplicate            a copy right after it, values and body included
 //   POST   /pages/:id/move                 { parentId, sort }
 //   DELETE /pages/:id                      to the trash, with the pages under it
 //   POST   /pages/:id/restore              back from the trash
@@ -92,6 +93,11 @@ function planningRouter({ guard = [auth], prisma } = {}) {
     const page = await P.updatePage(req.user, req.params.id, req.body || {}, db());
     if (page.saved) announce(req, page.spaceId, page.id, 'saved', page.version, page.parentId);
     res.json(page);
+  }));
+  router.post('/pages/:id/duplicate', wrap(async (req, res) => {
+    const page = await P.duplicatePage(req.user, req.params.id, db());
+    announce(req, page.spaceId, page.id, 'created', page.version, page.parentId);
+    res.status(201).json(page);
   }));
   router.post('/pages/:id/move', wrap(async (req, res) => {
     const page = await P.movePage(req.user, req.params.id, req.body || {}, db());

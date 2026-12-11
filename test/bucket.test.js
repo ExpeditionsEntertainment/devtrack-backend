@@ -198,6 +198,16 @@ test('Planning files go when their row is deleted, or a day after they were take
   assert.ok(left.some(k => bucket.urlFor(k) === kept.url));
   assert.ok(left.some(k => bucket.urlFor(k) === fresh.url));
   assert.ok(!left.some(k => bucket.urlFor(k) === dropped.url));
+
+  // A duplicate shares its files with the original: they stay while either row has them.
+  const copy = await P.duplicatePage(mia, row.id, db);
+  await P.setProps(mia, row.id, { art: null }, db);
+  for (const key of mem.files.keys()) if (bucket.urlFor(key) === kept.url) mem.age(key, 2 * DAY);
+  await P.sweepFiles(db);
+  assert.ok([...mem.files.keys()].some(k => bucket.urlFor(k) === kept.url), 'the copy still has it');
+  await P.setProps(mia, copy.id, { art: null }, db);
+  await P.sweepFiles(db);
+  assert.ok(![...mem.files.keys()].some(k => bucket.urlFor(k) === kept.url), 'now neither does');
 });
 
 test('/files opens a file through a signed link; private files and other studios\' paths are never served', async () => {

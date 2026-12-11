@@ -25,6 +25,8 @@ const { hasRole } = require('./middleware/roles');
 const LIMITS = { name: 60, title: 200, icon: 16, docBytes: 2 * 1024 * 1024, depth: 12, links: 500 };
 const ROLES = ['admin', 'editor', 'viewer'];
 const COLORS = ['violet', 'blue', 'teal', 'green', 'amber', 'orange', 'red', 'pink', 'slate'];
+// A property's choices have two more than a teamspace does.
+const OPTION_COLORS = [...COLORS, 'brown', 'default'];
 
 class PlanError extends Error {
   constructor(status, message, extra) { super(message); this.status = status; this.extra = extra; }
@@ -52,6 +54,8 @@ async function ensureSchema(prisma = getPrisma()) {
     `ALTER TABLE "PlanPage" ADD COLUMN IF NOT EXISTS "kind" TEXT NOT NULL DEFAULT 'page'`,
     `ALTER TABLE "PlanPage" ADD COLUMN IF NOT EXISTS "schema" JSONB`,
     `ALTER TABLE "PlanPage" ADD COLUMN IF NOT EXISTS "props" JSONB NOT NULL DEFAULT '{}'::jsonb`,
+    // The picture in the page's body picked for its gallery card; null: the first one.
+    `ALTER TABLE "PlanPage" ADD COLUMN IF NOT EXISTS "cover" TEXT`,
     `CREATE INDEX IF NOT EXISTS "PlanPage_space" ON "PlanPage" ("spaceId", "parentId")`,
     `CREATE INDEX IF NOT EXISTS "PlanPage_parent" ON "PlanPage" ("parentId")`,
     `CREATE INDEX IF NOT EXISTS "PlanSpaceMember_user" ON "PlanSpaceMember" ("userId")`,
@@ -68,6 +72,11 @@ const text = (v, max, what) => {
   return s;
 };
 const icon = v => (v == null || v === '' ? null : text(v, LIMITS.icon, 'icon'));
+const cover = v => {
+  if (v == null || v === '') return null;
+  if (typeof v !== 'string' || v.length > 2000 || !/^https?:\/\/\S+$/i.test(v)) throw new PlanError(400, 'cover must be the address of a picture on the page');
+  return v;
+};
 
 // ── who can do what ──
 
@@ -197,7 +206,7 @@ async function people(prisma = getPrisma()) {
 // ── pages ──
 
 const pageView = r => ({
-  id: r.id, spaceId: r.spaceId, parentId: r.parentId || null, kind: r.kind || 'page', title: r.title, icon: r.icon || null,
+  id: r.id, spaceId: r.spaceId, parentId: r.parentId || null, kind: r.kind || 'page', title: r.title, icon: r.icon || null, cover: r.cover || null,
   sort: Number(r.sort), version: r.version, createdBy: r.createdBy || null, updatedBy: r.updatedBy || null,
   createdAt: r.createdAt, updatedAt: r.updatedAt,
 });
@@ -303,10 +312,10 @@ function checkDoc(doc) {
 }
 
 /**
- * Title, icon and body. baseVersion: the version the editor started from. If someone else
+ * Title, icon, cover (the picture its gallery card shows) and body. baseVersion: the version the editor started from. If someone else
  * has saved since, nothing changes and the 409 carries their copy.
  */
-async function updatePage(user, id, { title, icon: ic, doc, baseVersion } = {}, prisma = getPrisma()) {
+async function updatePage(user, id, { title, icon: ic, cover: cov, doc, baseVersion } = {}, prisma = getPrisma()) {
   await ensureSchema(prisma);
   const r = await pageRow(id, prisma);
   await need(user, r.spaceId, 'editor', prisma);
@@ -314,6 +323,7 @@ async function updatePage(user, id, { title, icon: ic, doc, baseVersion } = {}, 
   const set = (col, v, cast = '') => { vals.push(v); sets.push(`"${col}" = $${vals.length}${cast}`); };
   if (title !== undefined) set('title', text(title, LIMITS.title, 'title'));
   if (ic !== undefined) set('icon', icon(ic));
+  if (cov !== undefined) set('cover', cover(cov));
   let body = null;
   if (doc !== undefined) {
     body = checkDoc(doc);
@@ -328,6 +338,28 @@ async function updatePage(user, id, { title, icon: ic, doc, baseVersion } = {}, 
     WHERE id = $${vals.length} RETURNING *`, ...vals);
   if (body) await saveLinks(id, prisma);
   return { ...pageView(out), saved: true };
+}
+
+/**
+ * A copy of a page (or a database's row, with its values) right after the one it was made from:
+ * its icon, body and cover too. The pages under it are not copied, and neither are databases.
+ * Uploaded files are shared with the original, not stored twice (sweepFiles keeps them for both).
+ */
+async function duplicatePage(user, id, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const r = await pageRow(id, prisma);
+  await need(user, r.spaceId, 'editor', prisma);
+  if (r.kind === 'database') throw new PlanError(400, 'A whole database can\'t be duplicated, only its rows');
+  const tail = ' (copy)';
+  const title = r.title ? `${[...r.title].slice(0, LIMITS.title - tail.length).join('').slice(0, LIMITS.title - tail.length)}${tail}` : '';
+  const [{ next }] = await prisma.$queryRawUnsafe(`SELECT min(sort) AS next FROM "PlanPage"
+    WHERE "spaceId" = $1 AND "parentId" IS NOT DISTINCT FROM $2 AND "archivedAt" IS NULL AND sort > $3::double precision`, r.spaceId, r.parentId, r.sort);
+  const sort = next == null ? Number(r.sort) + 1 : (Number(r.sort) + Number(next)) / 2;
+  const copy = newId();
+  await prisma.$executeRawUnsafe(`INSERT INTO "PlanPage" (id, "spaceId", "parentId", kind, title, icon, cover, doc, props, sort, "createdBy", "updatedBy")
+    SELECT $1, "spaceId", "parentId", kind, $2, icon, cover, doc, props, $3::double precision, $4, $4 FROM "PlanPage" WHERE id = $5`, copy, title, sort, user?.name || null, r.id);
+  await saveLinks(copy, prisma);
+  return page(user, copy, prisma);
 }
 
 /** Moved under another page of the same teamspace (or to the top), placed by sort. */
@@ -454,7 +486,7 @@ function checkSchema(raw) {
         ids.add(o.id);
         const on = text(o.name, LIMITS.name, 'option name');
         if (!on) throw new PlanError(400, 'Give each option a name');
-        const opt = { id: o.id, name: on, color: COLORS.includes(o.color) ? o.color : 'slate' };
+        const opt = { id: o.id, name: on, color: OPTION_COLORS.includes(o.color) ? o.color : 'slate' };
         if (p.type === 'status') opt.group = STATUS_GROUPS.includes(o.group) ? o.group : 'todo';
         return opt;
       });
@@ -577,17 +609,20 @@ const PEEK = { lines: 8, chars: 140 };
 const PEEK_TYPES = new Set(['paragraph', 'heading', 'bulletListItem', 'numberedListItem', 'checkListItem', 'quote', 'codeBlock']);
 
 /**
- * What a gallery card shows of a row's page: the first image's address, else its first few
- * lines (type, words, ticked) so the card can draw a small copy of the page. null when empty.
+ * What a gallery card shows of a row's page: the picture chosen for it (cover) while it is still
+ * on the page, else the first image's address, else its first few lines (type, words, ticked)
+ * so the card can draw a small copy of the page. null when empty.
  */
-function peekOf(doc) {
+function peekOf(doc, chosen = null) {
   if (!Array.isArray(doc)) return null;
   const lines = [];
   let image = null;
   const walk = (blocks, depth) => {
     for (const b of blocks || []) {
-      if (image) return;
-      if (b?.type === 'image' && typeof b.props?.url === 'string' && /^https?:\/\//i.test(b.props.url)) { image = b.props.url.slice(0, 2000); return; }
+      if (image && (!chosen || image === chosen)) return;
+      if (b?.type === 'image' && typeof b.props?.url === 'string' && /^https?:\/\//i.test(b.props.url)) {
+        if (!image || b.props.url === chosen) image = b.props.url.slice(0, 2000);
+      }
       if (lines.length < PEEK.lines && PEEK_TYPES.has(b?.type)) {
         const words = (Array.isArray(b.content) ? b.content : []).map(c => (typeof c?.text === 'string' ? c.text : c?.props?.title || c?.props?.name || '')).join('').trim();
         if (words || b.type === 'checkListItem') {
@@ -608,16 +643,17 @@ async function rows(user, id, prisma = getPrisma()) {
   const d = await databaseRow(id, prisma);
   const role = await need(user, d.spaceId, 'viewer', prisma);
   const schema = json(d.schema) || defaultSchema();
-  const list = await prisma.$queryRawUnsafe(`SELECT id, "spaceId", "parentId", kind, title, icon, sort, version, props, doc, "createdBy", "updatedBy", "createdAt", "updatedAt"
+  const list = await prisma.$queryRawUnsafe(`SELECT id, "spaceId", "parentId", kind, title, icon, cover, sort, version, props, doc, "createdBy", "updatedBy", "createdAt", "updatedAt"
     FROM "PlanPage" WHERE "parentId" = $1 AND "archivedAt" IS NULL ORDER BY sort, "createdAt" LIMIT 2000`, d.id);
-  const out = list.map(r => ({ ...pageView(r), props: json(r.props) || {}, peek: peekOf(json(r.doc)) }));
+  const out = list.map(r => ({ ...pageView(r), props: json(r.props) || {}, peek: peekOf(json(r.doc), r.cover) }));
   const refs = [...new Set(out.flatMap(r => cardRefsIn(r.props, schema)))];
   return { role, schema, rows: out, cards: refs.length ? await cards(user, refs, prisma) : [] };
 }
 
 /**
  * A database's properties and views, sent whole. A property that is deleted, or whose type
- * changes, has its values cleared from every row: they would no longer mean anything.
+ * changes, has its values cleared from every row: they would no longer mean anything. So does a
+ * choice that is deleted, or the rows holding it could not be changed again.
  */
 async function updateSchema(user, id, raw, prisma = getPrisma()) {
   await ensureSchema(prisma);
@@ -633,6 +669,19 @@ async function updateSchema(user, id, raw, prisma = getPrisma()) {
     if (before.properties.some(p => p.type === 'card' && dropped.includes(p.id))) {
       const list = await prisma.$queryRawUnsafe(`SELECT id FROM "PlanPage" WHERE "parentId" = $1`, d.id);
       for (const r of list) await saveLinks(r.id, prisma);
+    }
+  }
+  for (const p of next.properties) {
+    const was = before.properties.find(x => x.id === p.id);
+    const ids = (p.options || []).map(o => o.id);
+    if (!was?.options || dropped.includes(p.id) || was.options.every(o => ids.includes(o.id))) continue;
+    if (p.type === 'multi_select') {
+      await prisma.$executeRawUnsafe(`UPDATE "PlanPage" SET props = jsonb_set(props, ARRAY[$1::text],
+          (SELECT COALESCE(jsonb_agg(e ORDER BY n), '[]'::jsonb) FROM jsonb_array_elements(props -> $1::text) WITH ORDINALITY AS t(e, n) WHERE (e #>> '{}') = ANY($2::text[])))
+        WHERE "parentId" = $3 AND jsonb_typeof(props -> $1::text) = 'array'`, p.id, ids, d.id);
+      await prisma.$executeRawUnsafe(`UPDATE "PlanPage" SET props = props - $1::text WHERE "parentId" = $2 AND props -> $1::text = '[]'::jsonb`, p.id, d.id);
+    } else {
+      await prisma.$executeRawUnsafe(`UPDATE "PlanPage" SET props = props - $1::text WHERE "parentId" = $2 AND (props ->> $1::text) IS NOT NULL AND NOT ((props ->> $1::text) = ANY($3::text[]))`, p.id, d.id, ids);
     }
   }
   return { id: d.id, spaceId: d.spaceId, schema: next };
@@ -777,12 +826,14 @@ async function sweepFiles(prisma = getPrisma(), now = new Date(), store = requir
     const part = rowIds.slice(i, i + 500);
     for (const r of await prisma.$queryRawUnsafe(`SELECT id, props::text AS props FROM "PlanPage" WHERE id = ANY($1::text[])`, part)) rows.set(r.id, r.props);
   }
+  // By a file's key, not its whole address, so a change of address never makes every file look unused.
+  // A duplicated row points at the files of the one it was copied from: those stay while either has them.
+  const used = (await prisma.$queryRawUnsafe(`SELECT props::text AS props FROM "PlanPage" WHERE props::text LIKE '%/planning/%'`)).map(r => r.props).join('\n');
   const old = files.filter(f => {
+    if (used.includes(f.key.split('/').map(encodeURIComponent).join('/'))) return false;
     const props = rows.get(f.key.split('/')[2]);
     if (props == null) return true;
-    if (f.at && now - f.at < 86400000) return false;
-    // By its key, not its whole address, so a change of address never makes every file look unused.
-    return !props.includes(f.key.split('/').map(encodeURIComponent).join('/'));
+    return !(f.at && now - f.at < 86400000);
   });
   await store.remove(old.map(f => f.key));
   return { removed: old.length, bytes: old.reduce((n, f) => n + f.size, 0) };
@@ -793,7 +844,7 @@ module.exports = {
   PlanError, LIMITS, ROLES, COLORS, ensureSchema, roleIn, linksIn,
   spaces, createSpace, updateSpace, archiveSpace,
   members, setMember, removeMember, people,
-  pages, page, createPage, updatePage, movePage, archivePage, trash, restorePage,
+  pages, page, createPage, updatePage, duplicatePage, movePage, archivePage, trash, restorePage,
   PROP_TYPES, STATUS_GROUPS, defaultSchema, checkSchema, rows, updateSchema, setProps, uploadFile,
   backlinks, search, cards,
 };
