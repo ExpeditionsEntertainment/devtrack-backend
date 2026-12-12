@@ -1,4 +1,5 @@
-// The Planning page's API. Open to everyone signed in; each teamspace decides who sees it
+// The Planning page's API, for admins, planners, and anyone with the Planning box ticked on their
+// account (Admin > Pages they can open). Each teamspace then decides who sees it
 // (see planning.js for the roles).
 //
 //   GET    /spaces                         the teamspaces you can see, with your role
@@ -33,6 +34,7 @@
 
 const express = require('express');
 const auth = require('../middleware/auth');
+const { requirePageAccess } = require('../middleware/page-access');
 const P = require('../planning');
 const R = require('../asset-requests');
 
@@ -44,7 +46,7 @@ function announce(req, spaceId, pageId, kind, version = null, parentId = null) {
   } catch { /* nobody listening */ }
 }
 
-function planningRouter({ guard = [auth], prisma } = {}) {
+function planningRouter({ guard = [auth, requirePageAccess('planning', { roles: ['planner'] })], prisma } = {}) {
   const router = express.Router();
   const db = () => prisma || undefined;
   const wrap = fn => (req, res) => fn(req, res).catch(err => {

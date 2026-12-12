@@ -1,15 +1,15 @@
 const router = require('express').Router();
+const { defaultsSql, ensurePageBoxes } = require('../page-boxes');
 const { PrismaClient } = require('@prisma/client');
 const auth = require('../middleware/auth');
 const { hasRole } = require('../middleware/roles');
 
 const prisma = new PrismaClient();
-const PAGE_KEYS = ['bugs', 'suggestions', 'expenses', 'admin', 'tasks', 'reports', 'assets', 'revenue'];
 
 async function ensureUserAccessColumn() {
   // (Until Dec 2026 this also gave every engineer, admin and owner Reports on every call, a one-time
   // backfill from July that kept undoing Admin unticking it. The backfill had long since run; it's gone.)
-  await prisma.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "pageAccess" TEXT[]`);
+  await ensurePageBoxes(prisma);
 }
 
 // GET /api/users - list all engineers
@@ -60,13 +60,8 @@ router.get('/', auth, async (req, res) => {
         u.role,
         u."discordId",
         CASE
-          WHEN u.role = 'owner' THEN ARRAY['bugs','suggestions','expenses','admin','tasks','reports','assets']::text[]
-          ELSE COALESCE(u."pageAccess", CASE
-          WHEN u.role = 'admin' THEN ARRAY['bugs','suggestions','expenses','admin','tasks','reports','assets']::text[]
-          WHEN u.role = 'engineer' THEN ARRAY['bugs','suggestions','tasks','reports']::text[]
-          WHEN u.role IN ('qa', 'reviewer') THEN ARRAY['bugs']::text[]
-          ELSE ARRAY['bugs']::text[]
-        END)
+          WHEN u.role = 'owner' THEN ${defaultsSql('u.role')}
+          ELSE COALESCE(u."pageAccess", ${defaultsSql('u.role')})
         END AS "pageAccess",
         CASE WHEN u.role = 'engineer' THEN COALESCE(rc.resolved, 0) ELSE 0 END AS "resolvedReports",
         CASE WHEN u.role IN ('engineer', 'qa') THEN COALESCE(ac.accepted, 0) ELSE 0 END AS "acceptedReports",
