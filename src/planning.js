@@ -24,9 +24,13 @@ const { hasRole } = require('./middleware/roles');
 
 const LIMITS = { name: 60, title: 200, icon: 16, docBytes: 2 * 1024 * 1024, depth: 12, links: 500 };
 const ROLES = ['admin', 'editor', 'viewer'];
-const COLORS = ['violet', 'blue', 'teal', 'green', 'amber', 'orange', 'red', 'pink', 'slate'];
-// A property's choices have two more than a teamspace does.
-const OPTION_COLORS = [...COLORS, 'brown', 'default'];
+// The same list as the dashboard's next/src/lib/planColors.ts, which gives each its name and shade.
+const COLORS = ['violet', 'blue', 'teal', 'green', 'amber', 'orange', 'red', 'pink', 'slate', 'brown',
+  'white', 'silver', 'charcoal', 'tan', 'rust', 'peach', 'coral', 'crimson', 'maroon', 'gold', 'lemon', 'olive', 'lime', 'mint',
+  'emerald', 'forest', 'cyan', 'sky', 'electric', 'navy', 'indigo', 'periwinkle', 'lavender', 'grape', 'orchid', 'magenta',
+  'plum', 'hotpink', 'rose'];
+// A property's choices can also have no colour of their own.
+const OPTION_COLORS = [...COLORS, 'default'];
 
 class PlanError extends Error {
   constructor(status, message, extra) { super(message); this.status = status; this.extra = extra; }
@@ -56,6 +60,8 @@ async function ensureSchema(prisma = getPrisma()) {
     `ALTER TABLE "PlanPage" ADD COLUMN IF NOT EXISTS "props" JSONB NOT NULL DEFAULT '{}'::jsonb`,
     // The picture in the page's body picked for its gallery card; null: the first one.
     `ALTER TABLE "PlanPage" ADD COLUMN IF NOT EXISTS "cover" TEXT`,
+    // How the gallery card's picture sits in its frame: { url, x, y, zoom } (see coverPos below); null: centred.
+    `ALTER TABLE "PlanPage" ADD COLUMN IF NOT EXISTS "coverPos" JSONB`,
     `CREATE INDEX IF NOT EXISTS "PlanPage_space" ON "PlanPage" ("spaceId", "parentId")`,
     `CREATE INDEX IF NOT EXISTS "PlanPage_parent" ON "PlanPage" ("parentId")`,
     `CREATE INDEX IF NOT EXISTS "PlanSpaceMember_user" ON "PlanSpaceMember" ("userId")`,
@@ -76,6 +82,18 @@ const cover = v => {
   if (v == null || v === '') return null;
   if (typeof v !== 'string' || v.length > 2000 || !/^https?:\/\/\S+$/i.test(v)) throw new PlanError(400, 'cover must be the address of a picture on the page');
   return v;
+};
+
+/**
+ * Where a card's picture was moved to: the point that stays put (x and y, 0 to 100) and how far it
+ * is zoomed in (1 to 4). It names the picture it was set for, so another one starts centred.
+ */
+const coverPos = v => {
+  if (v == null) return null;
+  const n = (k, min, max) => { if (typeof v[k] !== 'number' || !(v[k] >= min && v[k] <= max)) throw new PlanError(400, `coverPos: ${k} must be from ${min} to ${max}`); return Math.round(v[k] * 100) / 100; };
+  const url = cover(v.url);
+  if (!url) throw new PlanError(400, 'coverPos needs the address of the picture');
+  return { url, x: n('x', 0, 100), y: n('y', 0, 100), zoom: n('zoom', 1, 4) };
 };
 
 // ── who can do what ──
@@ -206,7 +224,7 @@ async function people(prisma = getPrisma()) {
 // ── pages ──
 
 const pageView = r => ({
-  id: r.id, spaceId: r.spaceId, parentId: r.parentId || null, kind: r.kind || 'page', title: r.title, icon: r.icon || null, cover: r.cover || null,
+  id: r.id, spaceId: r.spaceId, parentId: r.parentId || null, kind: r.kind || 'page', title: r.title, icon: r.icon || null, cover: r.cover || null, coverPos: json(r.coverPos) || null,
   sort: Number(r.sort), version: r.version, createdBy: r.createdBy || null, updatedBy: r.updatedBy || null,
   createdAt: r.createdAt, updatedAt: r.updatedAt,
 });
@@ -358,10 +376,10 @@ function checkDoc(doc) {
 }
 
 /**
- * Title, icon, cover (the picture its gallery card shows) and body. baseVersion: the version the editor started from. If someone else
+ * Title, icon, cover (the picture its gallery card shows), coverPos (how it sits there) and body. baseVersion: the version the editor started from. If someone else
  * has saved since, nothing changes and the 409 carries their copy.
  */
-async function updatePage(user, id, { title, icon: ic, cover: cov, doc, baseVersion } = {}, prisma = getPrisma()) {
+async function updatePage(user, id, { title, icon: ic, cover: cov, coverPos: pos, doc, baseVersion } = {}, prisma = getPrisma()) {
   await ensureSchema(prisma);
   const r = await pageRow(id, prisma);
   await need(user, r.spaceId, 'editor', prisma);
@@ -370,6 +388,7 @@ async function updatePage(user, id, { title, icon: ic, cover: cov, doc, baseVers
   if (title !== undefined) set('title', text(title, LIMITS.title, 'title'));
   if (ic !== undefined) set('icon', icon(ic));
   if (cov !== undefined) set('cover', cover(cov));
+  if (pos !== undefined) { const p = coverPos(pos); set('coverPos', p && JSON.stringify(p), '::jsonb'); }
   let body = null;
   if (doc !== undefined) {
     body = checkDoc(doc);
@@ -402,8 +421,8 @@ async function duplicatePage(user, id, prisma = getPrisma()) {
     WHERE "spaceId" = $1 AND "parentId" IS NOT DISTINCT FROM $2 AND "archivedAt" IS NULL AND sort > $3::double precision`, r.spaceId, r.parentId, r.sort);
   const sort = next == null ? Number(r.sort) + 1 : (Number(r.sort) + Number(next)) / 2;
   const copy = newId();
-  await prisma.$executeRawUnsafe(`INSERT INTO "PlanPage" (id, "spaceId", "parentId", kind, title, icon, cover, doc, props, sort, "createdBy", "updatedBy")
-    SELECT $1, "spaceId", "parentId", kind, $2, icon, cover, doc, props, $3::double precision, $4, $4 FROM "PlanPage" WHERE id = $5`, copy, title, sort, user?.name || null, r.id);
+  await prisma.$executeRawUnsafe(`INSERT INTO "PlanPage" (id, "spaceId", "parentId", kind, title, icon, cover, "coverPos", doc, props, sort, "createdBy", "updatedBy")
+    SELECT $1, "spaceId", "parentId", kind, $2, icon, cover, "coverPos", doc, props, $3::double precision, $4, $4 FROM "PlanPage" WHERE id = $5`, copy, title, sort, user?.name || null, r.id);
   await saveLinks(copy, prisma);
   return page(user, copy, prisma);
 }
@@ -492,6 +511,37 @@ const VIEW_TYPES = ['table', 'board', 'gallery'];
 const VIEW_NAMES = { table: 'Table', board: 'Board', gallery: 'Gallery' };
 const DB_LIMITS = { props: 50, options: 100, views: 20, text: 2000, multi: 50, files: 20, fileName: 200, upload: 25 * 1024 * 1024 };
 const KEY = /^[A-Za-z0-9_-]{1,40}$/;
+// What a view's filter can ask of each type of property ('title' is the row's name). The page does the
+// filtering (dashboard: next/src/pages/planning/filters.ts); here they are only kept tidy.
+const BLANK = ['empty', 'filled'];
+const WORDS = ['has', 'lacks', 'is', 'not', ...BLANK];
+const PICKS = ['any', 'none', ...BLANK];
+const FILTER_OPS = {
+  title: WORDS, text: WORDS, url: WORDS, card: ['has', 'lacks', ...BLANK], files: BLANK, checkbox: ['yes', 'no'],
+  number: ['is', 'not', 'gt', 'gte', 'lt', 'lte', ...BLANK], date: ['is', 'before', 'after', ...BLANK],
+  select: PICKS, status: PICKS, multi_select: PICKS, person: PICKS,
+};
+const MAX_FILTERS = 20;
+
+/** A view's filters: those on a deleted property, or that no longer suit its type, are dropped, and so are deleted choices. */
+function checkFilters(raw, byId) {
+  const out = [];
+  for (const f of Array.isArray(raw) ? raw.slice(0, MAX_FILTERS) : []) {
+    const prop = f?.prop === 'title' ? { type: 'title' } : byId.get(f?.prop);
+    if (!prop || !FILTER_OPS[prop.type].includes(f.op)) continue;
+    let value = null;
+    if (f.op === 'any' || f.op === 'none') {
+      value = [...new Set(Array.isArray(f.value) ? f.value : [])].filter(v => typeof v === 'string' && v.length <= 100).slice(0, DB_LIMITS.options);
+      if (prop.options) value = value.filter(v => prop.options.some(o => o.id === v));
+    } else if (!BLANK.includes(f.op) && prop.type !== 'checkbox') {
+      if (prop.type === 'number') value = typeof f.value === 'number' && Number.isFinite(f.value) ? f.value : null;
+      else if (prop.type === 'date') value = typeof f.value === 'string' && DATE.test(f.value) ? f.value : null;
+      else value = typeof f.value === 'string' ? f.value.slice(0, 200) : null;
+    }
+    out.push({ prop: f.prop, op: f.op, value });
+  }
+  return out;
+}
 
 /** A new database's Status property, table and board; start: 'gallery' puts a gallery first (the /gallery command). */
 function defaultSchema(start) {
@@ -550,11 +600,13 @@ function checkSchema(raw) {
     vseen.add(v.id);
     if (!VIEW_TYPES.includes(v.type)) throw new PlanError(400, 'A view is a table, a board or a gallery');
     const groupBy = GROUPS_BY.includes(byId.get(v.groupBy)?.type) ? v.groupBy : null;
+    const filters = checkFilters(v.filters, byId);
     const sortProp = v.sort?.prop === 'title' || byId.has(v.sort?.prop) ? v.sort.prop : null;
     return {
       id: v.id, name: text(v.name, LIMITS.name, 'view name') || VIEW_NAMES[v.type], type: v.type,
       groupBy, sort: sortProp ? { prop: sortProp, dir: v.sort.dir === 'desc' ? 'desc' : 'asc' } : null,
       hidden: (Array.isArray(v.hidden) ? v.hidden : []).filter(h => byId.has(h)),
+      ...(filters.length ? { filters } : {}),
       // A gallery card's top: a peek at the row's page (its first image, else its first lines), or nothing.
       // It can also be a Files & media property: the first picture in it.
       ...(v.type === 'gallery' ? { cover: v.cover === 'none' ? 'none' : byId.get(v.cover)?.type === 'files' ? v.cover : 'content' } : {}),
@@ -689,7 +741,7 @@ async function rows(user, id, prisma = getPrisma()) {
   const d = await databaseRow(id, prisma);
   const role = await need(user, d.spaceId, 'viewer', prisma);
   const schema = json(d.schema) || defaultSchema();
-  const list = await prisma.$queryRawUnsafe(`SELECT id, "spaceId", "parentId", kind, title, icon, cover, sort, version, props, doc, "createdBy", "updatedBy", "createdAt", "updatedAt"
+  const list = await prisma.$queryRawUnsafe(`SELECT id, "spaceId", "parentId", kind, title, icon, cover, "coverPos", sort, version, props, doc, "createdBy", "updatedBy", "createdAt", "updatedAt"
     FROM "PlanPage" WHERE "parentId" = $1 AND "archivedAt" IS NULL ORDER BY sort, "createdAt" LIMIT 2000`, d.id);
   const out = list.map(r => ({ ...pageView(r), props: json(r.props) || {}, peek: peekOf(json(r.doc), r.cover) }));
   const refs = [...new Set(out.flatMap(r => cardRefsIn(r.props, schema)))];
@@ -750,14 +802,14 @@ async function setProps(user, id, raw, prisma = getPrisma()) {
 }
 
 /**
- * A file for one of a row's Files & media properties, kept in the bucket (see bucket.js) under the
- * teamspace and row. Gives back { url, name, type, size } for the page to add to the value.
+ * A file for one of a row's Files & media properties, or a picture put in a page's body, kept in the
+ * bucket (see bucket.js) under the teamspace and page. Gives back { url, name, type, size }.
  */
 async function uploadFile(user, id, { data, name, type }, prisma = getPrisma(), store = require('./bucket')) {
   await ensureSchema(prisma);
   const r = await pageRow(id, prisma);
   await need(user, r.spaceId, 'editor', prisma);
-  if (!(await databaseOf(r, prisma))) throw new PlanError(400, 'Files go on a database\'s rows');
+  if (r.kind === 'database') throw new PlanError(400, 'Files go on a page, or on one of a database\'s rows');
   if (!Buffer.isBuffer(data) || !data.length) throw new PlanError(400, 'That file is empty');
   if (data.length > DB_LIMITS.upload) throw new PlanError(413, `Files can be up to ${DB_LIMITS.upload / 1024 / 1024} MB`);
   if (!store.isConfigured()) throw new PlanError(503, 'File storage is not set up on the server');
@@ -860,7 +912,7 @@ async function cards(user, refs, prisma = getPrisma()) {
   } catch { return []; }
 }
 
-// Uploaded files nothing uses any more: their row is gone, or the file was taken off it (and it's
+// Uploaded files nothing uses any more: their page is gone, or the file was taken off it (and it's
 // over a day old, so one just uploaded and not saved yet stays). Run by the daily cleanup (storage.js).
 async function sweepFiles(prisma = getPrisma(), now = new Date(), store = require('./bucket')) {
   if (!store.isConfigured()) return { removed: 0, bytes: 0 };
@@ -874,7 +926,11 @@ async function sweepFiles(prisma = getPrisma(), now = new Date(), store = requir
   }
   // By a file's key, not its whole address, so a change of address never makes every file look unused.
   // A duplicated row points at the files of the one it was copied from: those stay while either has them.
-  const used = (await prisma.$queryRawUnsafe(`SELECT props::text AS props FROM "PlanPage" WHERE props::text LIKE '%/planning/%'`)).map(r => r.props).join('\n');
+  // A picture in a page's body counts wherever it was pasted; only the addresses are read, as bodies can be long.
+  const used = [
+    ...(await prisma.$queryRawUnsafe(`SELECT props::text AS props FROM "PlanPage" WHERE props::text LIKE '%/planning/%'`)).map(r => r.props),
+    ...(await prisma.$queryRawUnsafe(`SELECT DISTINCT m[1] AS key FROM "PlanPage" p, regexp_matches(p.doc::text, '/(planning/[^"?#\\\\[:space:]]+)', 'g') m WHERE p.doc::text LIKE '%/planning/%'`)).map(r => r.key),
+  ].join('\n');
   const old = files.filter(f => {
     if (used.includes(f.key.split('/').map(encodeURIComponent).join('/'))) return false;
     const props = rows.get(f.key.split('/')[2]);

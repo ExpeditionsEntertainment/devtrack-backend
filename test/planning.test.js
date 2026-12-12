@@ -391,7 +391,8 @@ test('Files & media: a list of files by address, and uploads go to storage under
   await assert.rejects(P.uploadFile(mia, row.id, { data: Buffer.alloc(0), name: 'x' }, db, store), { status: 400 });
   await assert.rejects(P.uploadFile(mia, row.id, { data: Buffer.from('x'), name: 'x' }, db, { isConfigured: () => false }), { status: 503 });
   const plain = await P.createPage(mia, s.id, { title: 'Notes' }, db);
-  await assert.rejects(P.uploadFile(mia, plain.id, { data: Buffer.from('x'), name: 'x' }, db, store), { status: 400 });
+  assert.match((await P.uploadFile(mia, plain.id, { data: Buffer.from('x'), name: 'x.png', type: 'image/png' }, db, store)).url, new RegExp(`/planning/${s.id}/${plain.id}/`), 'any page takes a picture');
+  await assert.rejects(P.uploadFile(mia, units.id, { data: Buffer.from('x'), name: 'x' }, db, store), { status: 400 }, 'the database itself has no body');
   // Turning Files into Text clears it, as any other change of type does.
   await P.setProps(mia, row.id, { art: ['https://cdn.example/a.png'] }, db);
   await P.updateSchema(mia, units.id, { ...withFiles, properties: withFiles.properties.map(p => (p.id === 'art' ? { ...p, type: 'text' } : p)) }, db);
@@ -508,4 +509,59 @@ test('the duplicate route makes the copy', async () => {
     assert.equal(res.status, 201);
     assert.equal((await res.json()).title, 'Ember (copy)');
   } finally { server.close(); }
+});
+
+test('a view keeps its filters, less the ones its properties no longer suit', async () => {
+  const db = await createDb();
+  const { d, schema } = await unitsWith(db, [
+    { id: 'rarity', name: 'Rarity', type: 'select', options: [{ id: 'a', name: 'Rare', color: 'hotpink' }, { id: 'b', name: 'Epic', color: 'navy' }] },
+    { id: 'cost', name: 'Cost', type: 'number' }, { id: 'due', name: 'Due', type: 'date' }, { id: 'ok', name: 'OK', type: 'checkbox' },
+  ]);
+  assert.deepEqual(schema.properties[0].options.map(o => o.color), ['hotpink', 'navy']);
+  assert.equal(schema.views[0].filters, undefined);
+  const save = async (next, filters) => (await P.updateSchema(mia, d.id, { ...next, views: [{ ...next.views[0], filters }] }, db)).schema;
+  const good = [
+    { prop: 'title', op: 'has', value: 'ember' }, { prop: 'rarity', op: 'any', value: ['a', 'b'] }, { prop: 'cost', op: 'gte', value: 300 },
+    { prop: 'due', op: 'before', value: '2026-12-31' }, { prop: 'ok', op: 'yes', value: null }, { prop: 'cost', op: 'is', value: null },
+  ];
+  const kept = await save(schema, [...good, { prop: 'gone', op: 'is', value: 1 }, { prop: 'cost', op: 'has', value: '3' }, null]);
+  assert.deepEqual(kept.views[0].filters, good, 'one still waiting for its value is kept');
+  const less = { ...kept, properties: kept.properties.filter(p => p.id !== 'cost').map(p => (p.id === 'rarity' ? { ...p, options: p.options.slice(1) } : p.id === 'due' ? { ...p, type: 'text' } : p)) };
+  assert.deepEqual((await save(less, good)).views[0].filters, [good[0], { prop: 'rarity', op: 'any', value: ['b'] }, good[4]]);
+});
+
+test('a card picture keeps where it was moved to, and a copy of the row has it too', async () => {
+  const db = await createDb();
+  const { s, d } = await unitsWith(db, []);
+  const r = await P.createPage(mia, s.id, { parentId: d.id, title: 'Ember' }, db);
+  const pos = { url: 'https://x.example/one.png', x: 12.345, y: 100, zoom: 1.5 };
+  const saved = { ...pos, x: 12.35 };
+  assert.deepEqual((await P.updatePage(mia, r.id, { coverPos: pos }, db)).coverPos, saved);
+  assert.deepEqual((await P.rows(mia, d.id, db)).rows[0].coverPos, saved);
+  assert.deepEqual((await P.duplicatePage(mia, r.id, db)).coverPos, saved);
+  for (const bad of [{ ...pos, x: 101 }, { ...pos, zoom: 0 }, { ...pos, y: '5' }, { ...pos, url: 'javascript:1' }, { x: 1, y: 1, zoom: 1 }]) {
+    await assert.rejects(P.updatePage(mia, r.id, { coverPos: bad }, db), { status: 400 });
+  }
+  assert.equal((await P.updatePage(mia, r.id, { coverPos: null }, db)).coverPos, null);
+});
+
+test('the cleanup keeps pictures that are in a page’s body, and drops ones taken out', async () => {
+  const db = await createDb();
+  const bucket = require('../src/bucket');
+  const mem = require('./helpers/memory-bucket').memoryBucket();
+  bucket.useStore(mem);
+  try {
+    const s = await P.createSpace(mia, { name: 'Notes' }, db);
+    const a = await P.createPage(mia, s.id, { title: 'A' }, db);
+    const b = await P.createPage(mia, s.id, { title: 'B' }, db);
+    const up = () => P.uploadFile(mia, a.id, { data: Buffer.from('png'), name: 'image.png', type: 'image/png' }, db);
+    const [own, moved, dropped] = [await up(), await up(), await up()];
+    const pic = f => ({ type: 'image', props: { url: f.url }, children: [] });
+    await P.updatePage(mia, a.id, { doc: [{ type: 'toggleListItem', content: [], children: [pic(own)] }] }, db);
+    await P.updatePage(mia, b.id, { doc: [pic(moved)] }, db);
+    for (const k of mem.files.keys()) mem.age(k, 2 * 86400000);
+    assert.equal((await P.sweepFiles(db)).removed, 1);
+    assert.deepEqual([...mem.files.keys()].map(bucket.urlFor).sort(), [own.url, moved.url].sort());
+    assert.ok(![...mem.files.keys()].map(bucket.urlFor).includes(dropped.url));
+  } finally { bucket.useStore(null); }
 });
