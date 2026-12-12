@@ -207,7 +207,10 @@ test('Planning files go when their row is deleted, or a day after they were take
   assert.ok([...mem.files.keys()].some(k => bucket.urlFor(k) === kept.url), 'the copy still has it');
   await P.setProps(mia, copy.id, { art: null }, db);
   await P.sweepFiles(db);
-  assert.ok(![...mem.files.keys()].some(k => bucket.urlFor(k) === kept.url), 'now neither does');
+  assert.ok([...mem.files.keys()].some(k => bucket.urlFor(k) === kept.url), 'an earlier version of the row still shows it');
+  await db.$executeRawUnsafe(`DELETE FROM "ItemVersion"`);
+  await P.sweepFiles(db);
+  assert.ok(![...mem.files.keys()].some(k => bucket.urlFor(k) === kept.url), 'now nothing does');
 });
 
 test('/files opens a file through a signed link; private files and other studios\' paths are never served', async () => {

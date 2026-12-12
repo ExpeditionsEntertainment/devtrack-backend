@@ -7,6 +7,11 @@
 //   PUT    /:id/scene         save { elements, app, baseVersion }: merged element by element
 //   PATCH  /:id               rename { name }
 //   DELETE /:id               archive it
+//   GET    /deleted           the deleted boards
+//   POST   /:id/restore       bring one back
+//   GET    /:id/versions      its earlier versions, and who left it as it is now
+//   GET    /:id/versions/:vid one, with its scene
+//   POST   /:id/versions/:vid/restore  go back to it (as it is now is kept first)
 //   POST   /:id/files         pictures { files: [{ id, mimeType, dataURL, created }] }
 //   GET    /:id/files?ids=    pictures by id (all of them without ids)
 //   PUT    /:id/preview       the small picture for the list { dataURL }
@@ -45,6 +50,7 @@ function whiteboardRouter({ guard = [auth, requirePageAccess('whiteboard', { rol
     announce(board.id, 'created', req, board.version);
     res.status(201).json(board);
   }));
+  router.get('/deleted', wrap(async (req, res) => res.json(await W.deleted(db()))));
   router.get('/:id', wrap(async (req, res) => res.json(await W.get(req.params.id, db()))));
   router.put('/:id/scene', wrap(async (req, res) => {
     const out = await W.save(req.params.id, req.body || {}, who(req), db());
@@ -60,6 +66,18 @@ function whiteboardRouter({ guard = [auth, requirePageAccess('whiteboard', { rol
     await W.remove(req.params.id, who(req), db());
     announce(req.params.id, 'removed', req);
     res.json({ ok: true });
+  }));
+  router.post('/:id/restore', wrap(async (req, res) => {
+    const board = await W.restore(req.params.id, who(req), db());
+    announce(board.id, 'restored', req, board.version);
+    res.json(board);
+  }));
+  router.get('/:id/versions', wrap(async (req, res) => res.json(await W.versions(req.params.id, db()))));
+  router.get('/:id/versions/:vid', wrap(async (req, res) => res.json(await W.version(req.params.id, req.params.vid, db()))));
+  router.post('/:id/versions/:vid/restore', wrap(async (req, res) => {
+    const board = await W.restoreVersion(req.params.id, req.params.vid, who(req), db());
+    announce(board.id, 'scene', req, board.version);
+    res.json(board);
   }));
   router.post('/:id/files', wrap(async (req, res) => res.json(await W.addFiles(req.params.id, req.body?.files, who(req), db()))));
   router.get('/:id/files', wrap(async (req, res) => {

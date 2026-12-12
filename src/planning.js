@@ -17,10 +17,13 @@
 //
 // Saving a page names the version it started from. If someone else saved in between, the
 // save is turned away (409) with their copy, rather than overwriting it.
-// A deleted page goes to the teamspace's trash with everything under it, and can come back.
+// A deleted page goes to the teamspace's trash with everything under it, and can come back; so can a
+// deleted teamspace. Earlier versions of a page, a row's values and a database's properties are kept
+// in history.js, and can be put back.
 
 const { getPrisma, newId } = require('./assets/db');
 const { hasRole } = require('./middleware/roles');
+const H = require('./history');
 
 const LIMITS = { name: 60, title: 200, icon: 16, docBytes: 2 * 1024 * 1024, depth: 12, links: 500 };
 const ROLES = ['admin', 'editor', 'viewer'];
@@ -62,6 +65,8 @@ async function ensureSchema(prisma = getPrisma()) {
     `ALTER TABLE "PlanPage" ADD COLUMN IF NOT EXISTS "cover" TEXT`,
     // How the gallery card's picture sits in its frame: { url, x, y, zoom } (see coverPos below); null: centred.
     `ALTER TABLE "PlanPage" ADD COLUMN IF NOT EXISTS "coverPos" JSONB`,
+    `ALTER TABLE "PlanSpace" ADD COLUMN IF NOT EXISTS "archivedBy" TEXT`,
+    `ALTER TABLE "PlanSpace" ADD COLUMN IF NOT EXISTS "archivedAt" TIMESTAMP`,
     `CREATE INDEX IF NOT EXISTS "PlanPage_space" ON "PlanPage" ("spaceId", "parentId")`,
     `CREATE INDEX IF NOT EXISTS "PlanPage_parent" ON "PlanPage" ("parentId")`,
     `CREATE INDEX IF NOT EXISTS "PlanSpaceMember_user" ON "PlanSpaceMember" ("userId")`,
@@ -173,7 +178,25 @@ async function updateSpace(user, id, { name, icon: ic, color, sort } = {}, prism
 async function archiveSpace(user, id, prisma = getPrisma()) {
   await ensureSchema(prisma);
   await need(user, id, 'admin', prisma);
-  await prisma.$executeRawUnsafe(`UPDATE "PlanSpace" SET archived = true, "updatedAt" = now() WHERE id = $1`, id);
+  await prisma.$executeRawUnsafe(`UPDATE "PlanSpace" SET archived = true, "archivedBy" = $2, "archivedAt" = now(), "updatedAt" = now() WHERE id = $1`, id, user?.name || null);
+}
+
+/** The deleted teamspaces you can bring back: the ones you were an admin of (site admins: all of them). */
+async function deletedSpaces(user, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const rows = await prisma.$queryRawUnsafe(`SELECT s.*,
+      (SELECT count(*)::int FROM "PlanPage" p WHERE p."spaceId" = s.id AND p."archivedAt" IS NULL AND NOT EXISTS (SELECT 1 FROM "PlanPage" d WHERE d.id = p."parentId" AND d.kind = 'database')) AS pages,
+      (SELECT count(*)::int FROM "PlanSpaceMember" x WHERE x."spaceId" = s.id) AS members
+    FROM "PlanSpace" s WHERE s.archived AND ($2 OR EXISTS (SELECT 1 FROM "PlanSpaceMember" m WHERE m."spaceId" = s.id AND m."userId" = $1 AND m.role = 'admin'))
+    ORDER BY COALESCE(s."archivedAt", s."updatedAt") DESC LIMIT 200`, String(user?.id || ''), isSiteAdmin(user));
+  return rows.map(r => ({ ...spaceView(r, 'admin'), archivedAt: r.archivedAt || r.updatedAt, archivedBy: r.archivedBy || null }));
+}
+
+/** Back with its pages and members, as it was. */
+async function restoreSpace(user, id, prisma = getPrisma()) {
+  if (!(await deletedSpaces(user, prisma)).some(s => s.id === id)) throw new PlanError(404, 'No such deleted teamspace');
+  await prisma.$executeRawUnsafe(`UPDATE "PlanSpace" SET archived = false, "archivedBy" = NULL, "archivedAt" = NULL, "updatedAt" = now() WHERE id = $1`, id);
+  return (await spaces(user, prisma)).find(s => s.id === id);
 }
 
 // ── members ──
@@ -398,11 +421,143 @@ async function updatePage(user, id, { title, icon: ic, cover: cov, coverPos: pos
     set('doc', JSON.stringify(body), '::jsonb');
   }
   if (!sets.length) return { ...pageView(r), saved: false };
+  await keepPage(r, user, body && lossIn(json(r.doc), body), prisma);
   vals.push(user?.name || null, id);
   const [out] = await prisma.$queryRawUnsafe(`UPDATE "PlanPage" SET ${sets.join(', ')}, version = version + 1, "updatedBy" = $${vals.length - 1}, "updatedAt" = now()
     WHERE id = $${vals.length} RETURNING *`, ...vals);
   if (body) await saveLinks(id, prisma);
   return { ...pageView(out), saved: true };
+}
+
+// ── earlier versions (history.js) ──
+
+const keyed = v => (typeof v === 'string' ? v : JSON.stringify(v ?? null));
+/** The blocks with something in them, by id. */
+function filledBlocks(doc) {
+  const out = new Set();
+  const walk = list => {
+    for (const b of Array.isArray(list) ? list : []) {
+      if (b?.props?.url || (Array.isArray(b?.content) ? b.content.some(c => c?.type !== 'text' || c.text?.trim()) : b?.content)) out.add(b.id || keyed(b));
+      walk(b?.children);
+    }
+  };
+  walk(doc);
+  return out;
+}
+
+/** What a save takes off a page, when it is a lot: a note for its history, else null. */
+function lossIn(before, after) {
+  const was = filledBlocks(before), now = filledBlocks(after);
+  return H.bigLoss([...was].filter(id => !now.has(id)).length, was.size, 'block');
+}
+
+/** A page as it is, for its history; null when there is nothing on it yet. A database's has its rows' values too: deleting a property clears them. */
+async function pageState(r, prisma) {
+  const s = { title: r.title, icon: r.icon || null, cover: r.cover || null, coverPos: json(r.coverPos) || null, doc: json(r.doc) || [] };
+  if (r.kind === 'database') {
+    s.schema = json(r.schema) || defaultSchema();
+    s.rows = Object.fromEntries((await prisma.$queryRawUnsafe(`SELECT id, props FROM "PlanPage" WHERE "parentId" = $1`, r.id)).map(x => [x.id, json(x.props) || {}]));
+    return s;
+  }
+  s.props = json(r.props) || {};
+  return s.title || filledBlocks(s.doc).size || Object.keys(s.props).length ? s : null;
+}
+
+const keepPage = (r, user, note, prisma, must = false) =>
+  H.keep(prisma, 'page', r.id, { state: () => pageState(r, prisma), leftBy: r.updatedBy || null, changedBy: user?.name || null, note, must });
+
+/** A page's earlier versions, newest first, and who left it as it is now. */
+async function pageVersions(user, id, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const r = await pageRow(id, prisma);
+  const role = await need(user, r.spaceId, 'viewer', prisma);
+  return { canRestore: RANK[role] >= RANK.editor, current: { by: r.updatedBy || r.createdBy || null, at: r.updatedAt }, versions: await H.list(prisma, 'page', r.id) };
+}
+
+/** One of them, with what was on it. */
+async function pageVersion(user, id, versionId, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const r = await pageRow(id, prisma);
+  await need(user, r.spaceId, 'viewer', prisma);
+  const v = await H.get(prisma, 'page', r.id, versionId);
+  if (!v) throw new PlanError(404, 'That version is no longer kept');
+  const { rows: values, ...state } = v.state;
+  return { ...v, state: { ...state, ...(values ? { rowCount: Object.keys(values).length } : {}) } };
+}
+
+/**
+ * A page goes back to an earlier version: its title, icon, cover and body, a row's values, a
+ * database's properties and views. As it is now is kept first, so this can be undone the same way.
+ */
+async function restoreVersion(user, id, versionId, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const r = await pageRow(id, prisma);
+  await need(user, r.spaceId, 'editor', prisma);
+  const v = await H.get(prisma, 'page', r.id, versionId);
+  if (!v) throw new PlanError(404, 'That version is no longer kept');
+  const s = v.state;
+  await keepPage(r, user, 'put an older version back', prisma, true);
+  if (r.kind === 'database' && s.schema) await restoreSchema(user, r, s, prisma);
+  const db = s.props ? await databaseOf(r, prisma) : null;
+  const props = db ? await stillFits(json(db.schema) || defaultSchema(), s.props, prisma) : json(r.props) || {};
+  await prisma.$executeRawUnsafe(`UPDATE "PlanPage" SET title = $1, icon = $2, cover = $3, "coverPos" = $4::jsonb, doc = $5::jsonb, props = $6::jsonb,
+    version = version + 1, "updatedBy" = $7, "updatedAt" = now() WHERE id = $8`, s.title, s.icon, s.cover, s.coverPos ? JSON.stringify(s.coverPos) : null,
+  JSON.stringify(s.doc), JSON.stringify(props), user?.name || null, r.id);
+  await saveLinks(r.id, prisma);
+  return page(user, r.id, prisma);
+}
+
+/** A row's earlier values that its database still has a place for: a property or choice deleted since is left out. */
+async function stillFits(schema, values, prisma) {
+  const out = {};
+  for (const [key, v] of Object.entries(values)) {
+    const prop = (schema.properties || []).find(p => p.id === key);
+    const value = prop?.type === 'multi_select' && Array.isArray(v) ? v.filter(x => prop.options.some(o => o.id === x)) : v;
+    try { const ok = await checkProps(schema, { [key]: value }, prisma); if (ok[key] != null) out[key] = ok[key]; } catch { /* no longer fits */ }
+  }
+  return out;
+}
+
+/**
+ * A database's earlier properties and views. The values cleared with a property or a choice deleted
+ * since come back; every other value stays as it is now.
+ */
+async function restoreSchema(user, r, s, prisma) {
+  const before = json(r.schema) || defaultSchema();
+  const { schema } = await updateSchema(user, r.id, s.schema, prisma, { keep: false });
+  const now = await prisma.$queryRawUnsafe(`SELECT id, props FROM "PlanPage" WHERE "parentId" = $1`, r.id);
+  for (const row of now) {
+    const had = s.rows?.[row.id], has = json(row.props) || {};
+    if (!had) continue;
+    const back = {};
+    for (const p of schema.properties) {
+      const old = had[p.id], was = before.properties.find(x => x.id === p.id);
+      if (old == null) continue;
+      if (!was || !keepsValues(was.type, p.type)) { back[p.id] = old; continue; }
+      const lost = x => (p.options || []).some(o => o.id === x) && !(was.options || []).some(o => o.id === x);
+      if (p.type === 'multi_select') {
+        const add = (Array.isArray(old) ? old : []).filter(x => lost(x) && !(has[p.id] || []).includes(x));
+        if (add.length) back[p.id] = [...(has[p.id] || []), ...add];
+      } else if (p.options && has[p.id] == null && lost(old)) back[p.id] = old;
+    }
+    if (!Object.keys(back).length) continue;
+    await prisma.$executeRawUnsafe(`UPDATE "PlanPage" SET props = props || $1::jsonb WHERE id = $2`, JSON.stringify(back), row.id);
+    await saveLinks(row.id, prisma);
+  }
+}
+
+/** What new properties and views take off a database: a note for its history, else null. */
+function schemaLoss(before, next) {
+  const quote = list => list.map(x => `\u201c${x.name}\u201d`).join(', ').slice(0, 200);
+  const find = p => next.properties.find(x => x.id === p.id);
+  const gone = before.properties.filter(p => !find(p));
+  if (gone.length) return `deleted the ${gone.length > 1 ? 'properties' : 'property'} ${quote(gone)}`;
+  const retyped = before.properties.filter(p => !keepsValues(p.type, find(p).type));
+  if (retyped.length) return `changed the type of ${quote(retyped)}`;
+  const fewer = before.properties.filter(p => (p.options || []).some(o => !(find(p).options || []).some(x => x.id === o.id)));
+  if (fewer.length) return `deleted choices from ${quote(fewer)}`;
+  const views = before.views.filter(v => !next.views.some(x => x.id === v.id));
+  return views.length ? `deleted the ${views.length > 1 ? 'views' : 'view'} ${quote(views)}` : null;
 }
 
 /**
@@ -753,12 +908,13 @@ async function rows(user, id, prisma = getPrisma()) {
  * changes, has its values cleared from every row: they would no longer mean anything. So does a
  * choice that is deleted, or the rows holding it could not be changed again.
  */
-async function updateSchema(user, id, raw, prisma = getPrisma()) {
+async function updateSchema(user, id, raw, prisma = getPrisma(), { keep = true } = {}) {
   await ensureSchema(prisma);
   const d = await databaseRow(id, prisma);
   await need(user, d.spaceId, 'editor', prisma);
   const before = json(d.schema) || defaultSchema();
   const next = checkSchema(raw);
+  if (keep) await keepPage(d, user, schemaLoss(before, next), prisma);
   const nextById = new Map(next.properties.map(p => [p.id, p]));
   const dropped = before.properties.filter(p => !nextById.has(p.id) || !keepsValues(p.type, nextById.get(p.id).type)).map(p => p.id);
   await prisma.$executeRawUnsafe(`UPDATE "PlanPage" SET schema = $1::jsonb, "updatedBy" = $2, "updatedAt" = now() WHERE id = $3`, JSON.stringify(next), user?.name || null, d.id);
@@ -795,6 +951,7 @@ async function setProps(user, id, raw, prisma = getPrisma()) {
   const values = await checkProps(json(db.schema) || defaultSchema(), raw, prisma);
   const keep = Object.fromEntries(Object.entries(values).filter(([, v]) => v !== null));
   const clear = Object.keys(values).filter(k => values[k] === null);
+  await keepPage(r, user, null, prisma);
   const [out] = await prisma.$queryRawUnsafe(`UPDATE "PlanPage" SET props = (props || $1::jsonb) - $2::text[], "updatedBy" = $3, "updatedAt" = now()
     WHERE id = $4 RETURNING *`, JSON.stringify(keep), clear, user?.name || null, id);
   await saveLinks(id, prisma);
@@ -930,6 +1087,8 @@ async function sweepFiles(prisma = getPrisma(), now = new Date(), store = requir
   const used = [
     ...(await prisma.$queryRawUnsafe(`SELECT props::text AS props FROM "PlanPage" WHERE props::text LIKE '%/planning/%'`)).map(r => r.props),
     ...(await prisma.$queryRawUnsafe(`SELECT DISTINCT m[1] AS key FROM "PlanPage" p, regexp_matches(p.doc::text, '/(planning/[^"?#\\\\[:space:]]+)', 'g') m WHERE p.doc::text LIKE '%/planning/%'`)).map(r => r.key),
+    // And the ones an earlier version shows, so putting it back brings its pictures too.
+    ...(await H.filesKept(prisma)),
   ].join('\n');
   const old = files.filter(f => {
     if (used.includes(f.key.split('/').map(encodeURIComponent).join('/'))) return false;
@@ -944,7 +1103,8 @@ async function sweepFiles(prisma = getPrisma(), now = new Date(), store = requir
 module.exports = {
   peekOf, sweepFiles,
   PlanError, LIMITS, ROLES, COLORS, ensureSchema, roleIn, linksIn,
-  spaces, createSpace, updateSpace, archiveSpace,
+  spaces, createSpace, updateSpace, archiveSpace, deletedSpaces, restoreSpace,
+  pageVersions, pageVersion, restoreVersion,
   members, setMember, removeMember, people,
   pages, page, createPage, updatePage, duplicatePage, movePage, archivePage, trash, restorePage,
   PROP_TYPES, STATUS_GROUPS, defaultSchema, checkSchema, rows, updateSchema, setProps, uploadFile,

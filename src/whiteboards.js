@@ -9,9 +9,12 @@
 //   preview   a small picture of the whole board for the list, made in the browser
 //
 // A deleted element stays in the scene marked isDeleted, the way Excalidraw keeps it, so the
-// deletion reaches everyone else's copy too. A deleted board is archived, not dropped.
+// deletion reaches everyone else's copy too. A deleted board is archived, not dropped, and can be
+// brought back. Earlier versions of a board are kept in history.js, and can be put back.
 
+const crypto = require('node:crypto');
 const { getPrisma, newId } = require('./assets/db');
+const H = require('./history');
 
 const LIMITS = {
   name: 80,
@@ -163,6 +166,9 @@ async function save(id, { elements, app, baseVersion } = {}, by, prisma = getPri
     }
     const body = JSON.stringify(merged.elements);
     if (Buffer.byteLength(body) > LIMITS.sceneBytes) throw new WhiteboardError(413, 'This board is too big to save. Try splitting it into two.');
+    const left = new Set(merged.elements.filter(e => !e.isDeleted).map(e => e.id));
+    const had = r.elements.filter(e => !e.isDeleted);
+    await keepBoard(r, by, H.bigLoss(had.filter(e => !left.has(e.id)).length, had.length, 'shape'), prisma);
     const n = await prisma.$executeRawUnsafe(`UPDATE "Whiteboard" SET elements = $1::jsonb, app = $2::jsonb, version = version + 1,
       "updatedBy" = $3, "updatedAt" = now() WHERE id = $4 AND version = $5 AND NOT archived`, body, JSON.stringify(nextApp), by || null, r.id, r.version);
     if (n === 1) {
@@ -171,6 +177,70 @@ async function save(id, { elements, app, baseVersion } = {}, by, prisma = getPri
     }
   }
   throw new WhiteboardError(409, 'Others are saving this board right now. Try again in a moment.');
+}
+
+// ── earlier versions (history.js) ──
+
+/** A board as it is: its shapes, without the deleted ones. Nothing is kept of an empty board. */
+const keepBoard = (r, by, note, prisma, must = false) => H.keep(prisma, 'board', r.id, {
+  state: () => { const elements = r.elements.filter(e => !e.isDeleted); return elements.length ? { elements, app: r.app } : null; },
+  leftBy: r.updatedBy || null, changedBy: by || null, note, must,
+});
+
+async function versions(id, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const r = await row(id, prisma);
+  return { canRestore: true, current: { by: r.updatedBy || r.createdBy || null, at: r.updatedAt }, versions: await H.list(prisma, 'board', r.id) };
+}
+
+async function version(id, versionId, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const r = await row(id, prisma);
+  const v = await H.get(prisma, 'board', r.id, versionId);
+  if (!v) throw new WhiteboardError(404, 'That version is no longer kept');
+  return v;
+}
+
+/**
+ * The board goes back to an earlier version. Each shape is put back as a newer copy of itself, and
+ * the ones drawn since are marked deleted, so it reaches everyone's open copy like any other change.
+ * The board as it is now is kept first, so this can be undone the same way.
+ */
+async function restoreVersion(id, versionId, by, prisma = getPrisma()) {
+  const { state } = await version(id, versionId, prisma);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const r = await row(id, prisma);
+    await keepBoard(r, by, 'put an older version back', prisma, true);
+    const stamp = (e, cur) => ({ ...e, version: Math.max(e.version, cur?.version || 0) + 1, versionNonce: crypto.randomInt(1, 2 ** 31 - 1), updated: Date.now() });
+    const now = new Map(r.elements.map(e => [e.id, e]));
+    const then = new Set(state.elements.map(e => e.id));
+    const elements = [
+      ...state.elements.map(e => {
+        const cur = now.get(e.id);
+        return cur && !cur.isDeleted && cur.version === e.version && cur.versionNonce === e.versionNonce ? cur : stamp({ ...e, isDeleted: false }, cur);
+      }),
+      ...r.elements.filter(e => !then.has(e.id)).map(e => (e.isDeleted ? e : stamp({ ...e, isDeleted: true }))),
+    ].sort(byIndex);
+    const n = await prisma.$executeRawUnsafe(`UPDATE "Whiteboard" SET elements = $1::jsonb, app = $2::jsonb, version = version + 1,
+      "updatedBy" = $3, "updatedAt" = now() WHERE id = $4 AND version = $5 AND NOT archived`, JSON.stringify(elements), JSON.stringify(state.app || {}), by || null, r.id, r.version);
+    if (n === 1) return get(r.id, prisma);
+  }
+  throw new WhiteboardError(409, 'Others are saving this board right now. Try again in a moment.');
+}
+
+/** The deleted boards, latest first: deleting one stamps who and when as its last change. */
+async function deleted(prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  return (await prisma.$queryRawUnsafe(`SELECT id, name, version, preview, "createdBy", "updatedBy", "createdAt", "updatedAt"
+    FROM "Whiteboard" WHERE archived ORDER BY "updatedAt" DESC LIMIT 200`)).map(view);
+}
+
+async function restore(id, by, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const n = await prisma.$executeRawUnsafe(`UPDATE "Whiteboard" SET archived = false, "updatedBy" = $1, "updatedAt" = now() WHERE id = $2 AND archived`, by || null, String(id));
+  if (n !== 1) throw new WhiteboardError(404, 'No such deleted board');
+  const r = await row(id, prisma);
+  return view({ ...r, shapes: live(r.elements) });
 }
 
 async function rename(id, name, prisma = getPrisma()) {
@@ -229,4 +299,4 @@ async function setPreview(id, dataURL, prisma = getPrisma()) {
   return { ok: true };
 }
 
-module.exports = { LIMITS, WhiteboardError, ensureSchema, merge, list, create, get, save, rename, remove, addFiles, files, setPreview };
+module.exports = { LIMITS, WhiteboardError, ensureSchema, merge, list, create, get, save, rename, remove, deleted, restore, versions, version, restoreVersion, addFiles, files, setPreview };
