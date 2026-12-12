@@ -1,5 +1,5 @@
-// The Whiteboard page's API, for the same people as the Assets board (admins, and anyone
-// with the Assets box ticked on their account in Admin > Page Access), and planners.
+// The Whiteboard page's API, for admins, planners, and anyone with the Whiteboard
+// box ticked on their account (Admin > Pages they can open).
 //
 //   GET    /                  the boards, without their scenes
 //   POST   /                  a new board { name }
@@ -28,7 +28,7 @@ function announce(id, kind, req, version = null) {
 }
 
 /** guard: what runs before every route (the demo server signs people in its own way). */
-function whiteboardRouter({ guard = [auth, requirePageAccess('assets', { roles: ['planner'] })], prisma } = {}) {
+function whiteboardRouter({ guard = [auth, requirePageAccess('whiteboard', { roles: ['planner'] })], prisma } = {}) {
   const router = express.Router();
   const db = () => prisma || undefined;
   const wrap = fn => (req, res) => fn(req, res).catch(err => {

@@ -7,10 +7,10 @@ const sessions = require('../sessions');
 const access = require('../access-log');
 const { requireRole } = require('../middleware/roles');
 const signin = require('../signin');
+const { PAGES, defaultPageAccess, ensurePageBoxes } = require('../page-boxes');
 
 const prisma = new PrismaClient();
 const VALID_ROLES = new Set(['owner', 'admin', 'engineer', 'qa', 'reviewer', 'planner']);
-const VALID_PAGE_ACCESS = new Set(['bugs', 'suggestions', 'expenses', 'admin', 'tasks', 'reports', 'assets', 'revenue']);
 // Pages that no longer exist. A dashboard tab still open from before may send them; drop them quietly.
 const RETIRED_PAGES = new Set(['imports']);
 const LOGIN_WINDOW_MS = parseInt(process.env.LOGIN_RATE_WINDOW_MS || `${15 * 60 * 1000}`, 10);
@@ -59,14 +59,7 @@ function optionalUser(req) {
 async function ensureUserAccessColumn() {
   // (Until Dec 2026 this also gave every engineer, admin and owner Reports on every call, a one-time
   // backfill from July that kept undoing Admin unticking it. The backfill had long since run; it's gone.)
-  await prisma.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "pageAccess" TEXT[]`);
-}
-
-function defaultPageAccess(role) {
-  if (['owner', 'admin'].includes(role)) return ['bugs', 'suggestions', 'expenses', 'admin', 'tasks', 'reports', 'assets'];
-  if (role === 'engineer') return ['bugs', 'suggestions', 'tasks', 'reports'];
-  if (role === 'planner') return []; // Planning and the Whiteboard, which come with the role (middleware/planner.js)
-  return ['bugs'];
+  await ensurePageBoxes(prisma);
 }
 
 async function getPageAccess(userId, role) {
@@ -276,7 +269,7 @@ router.patch('/users/:id', auth, requireRole('admin'), async (req, res) => {
       await prisma.$executeRawUnsafe(`UPDATE "User" SET "pageAccess" = $1 WHERE id = $2`, user.pageAccess, user.id);
     } else if (pageAccess !== undefined) {
       const access = Array.isArray(pageAccess) ? pageAccess.filter(page => !RETIRED_PAGES.has(page)) : pageAccess;
-      if (!Array.isArray(access) || access.some(page => !VALID_PAGE_ACCESS.has(page))) {
+      if (!Array.isArray(access) || access.some(page => !PAGES.has(page))) {
         return res.status(400).json({ error: 'Invalid page access' });
       }
       await prisma.$executeRawUnsafe(`UPDATE "User" SET "pageAccess" = $1 WHERE id = $2`, access, req.params.id);
