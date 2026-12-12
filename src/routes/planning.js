@@ -12,7 +12,7 @@
 //   POST   /spaces/:id/pages               a new page { parentId, title, icon, doc, kind: 'page'|'database', props }
 //   GET    /spaces/:id/trash               its deleted pages
 //   GET    /pages/:id                      one page with its body, path and backlinks
-//   PATCH  /pages/:id                      { title, icon, cover, doc, baseVersion }: 409 if someone saved first
+//   PATCH  /pages/:id                      { title, icon, cover, coverPos, doc, baseVersion }: 409 if someone saved first
 //   POST   /pages/:id/duplicate            a copy right after it, values and body included
 //   POST   /pages/:id/move                 { parentId, sort }
 //   DELETE /pages/:id                      to the trash, with the pages under it
