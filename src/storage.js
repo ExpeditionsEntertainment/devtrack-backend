@@ -222,6 +222,9 @@ async function cleanup(prisma = getPrisma(), now = new Date(), by = 'daily') {
       bugFiles = await bucket.remove(keys);
     } catch (err) { console.error('[Storage] Clearing bug report files failed:', err.message); }
   }
+  // Older versions of pages and whiteboards (see history.js), before the files only they showed.
+  let versions = 0;
+  try { versions = num(await require('./history').cleanup(prisma, now)); } catch (err) { console.error('[Storage] Thinning the version history failed:', err.message); }
   // Bucket files nothing points at any more (moved database files whose row went; Planning rows deleted for good).
   let swept = { removed: 0, bytes: 0 };
   try {
@@ -237,7 +240,7 @@ async function cleanup(prisma = getPrisma(), now = new Date(), by = 'daily') {
   // Access events older than half a year too (see access-log.js).
   let accessEvents = 0;
   try { accessEvents = num(await require('./access-log').cleanup(prisma, now)); } catch (err) { console.error('[Storage] Clearing old access events failed:', err.message); }
-  const result = { at: now, by, images: gone.length, fbx: num(fbx), rbxm: num(rbxm), bugFiles, unused: swept.removed, signIns, accessEvents, freed };
+  const result = { at: now, by, images: gone.length, fbx: num(fbx), rbxm: num(rbxm), bugFiles, unused: swept.removed, signIns, accessEvents, versions, freed };
   await B.setMeta('storageCleanup', result, prisma);
   listed = null;
   if (freed) console.log(`[Storage] Cleared ${gone.length} Discord image(s), ${result.fbx} Studio FBX(s), ${result.rbxm} .rbxm(s), ${bugFiles} bug file(s), ${swept.removed} unused file(s): ${(freed / 1048576).toFixed(1)} MB`);

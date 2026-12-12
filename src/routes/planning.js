@@ -6,6 +6,8 @@
 //   POST   /spaces                         a new one { name, icon, color }: you become its admin
 //   PATCH  /spaces/:id                     { name, icon, color, sort }             (its admins)
 //   DELETE /spaces/:id                     archive it                              (its admins)
+//   GET    /deleted-spaces                 the deleted ones you can bring back     (their admins)
+//   POST   /spaces/:id/restore             bring one back, pages and members included
 //   GET    /spaces/:id/members             who is in it
 //   PUT    /spaces/:id/members/:userId     add someone or change their role { role } (its admins)
 //   DELETE /spaces/:id/members/:userId     take someone off (or leave it yourself)
@@ -18,6 +20,9 @@
 //   POST   /pages/:id/move                 { parentId, sort }
 //   DELETE /pages/:id                      to the trash, with the pages under it
 //   POST   /pages/:id/restore              back from the trash
+//   GET    /pages/:id/versions             its earlier versions, and who left it as it is now
+//   GET    /pages/:id/versions/:vid        one, with what was on it
+//   POST   /pages/:id/versions/:vid/restore  go back to it (as it is now is kept first)
 //   GET    /pages/:id/rows                 a database's rows with their values (and the cards they point at)
 //   PUT    /pages/:id/schema               a database's properties and views, sent whole
 //   PATCH  /pages/:id/props                some of a row's values { propId: value } (null clears one)
@@ -76,6 +81,13 @@ function planningRouter({ guard = [auth, requirePageAccess('planning', { roles: 
     res.json({ ok: true });
   }));
 
+  router.get('/deleted-spaces', wrap(async (req, res) => res.json(await P.deletedSpaces(req.user, db()))));
+  router.post('/spaces/:id/restore', wrap(async (req, res) => {
+    const space = await P.restoreSpace(req.user, req.params.id, db());
+    announce(req, space.id, null, 'space');
+    res.json(space);
+  }));
+
   router.get('/spaces/:id/members', wrap(async (req, res) => res.json(await P.members(req.user, req.params.id, db()))));
   router.put('/spaces/:id/members/:userId', wrap(async (req, res) => {
     const list = await P.setMember(req.user, req.params.id, req.params.userId, req.body?.role, db());
@@ -120,6 +132,15 @@ function planningRouter({ guard = [auth, requirePageAccess('planning', { roles: 
   router.post('/pages/:id/restore', wrap(async (req, res) => {
     const page = await P.restorePage(req.user, req.params.id, db());
     announce(req, page.spaceId, page.id, 'restored', page.version, page.parentId);
+    res.json(page);
+  }));
+  router.get('/pages/:id/versions', wrap(async (req, res) => res.json(await P.pageVersions(req.user, req.params.id, db()))));
+  router.get('/pages/:id/versions/:vid', wrap(async (req, res) => res.json(await P.pageVersion(req.user, req.params.id, req.params.vid, db()))));
+  router.post('/pages/:id/versions/:vid/restore', wrap(async (req, res) => {
+    const page = await P.restoreVersion(req.user, req.params.id, req.params.vid, db());
+    announce(req, page.spaceId, page.id, 'saved', page.version, page.parentId);
+    if (page.kind === 'database') announce(req, page.spaceId, page.id, 'schema');
+    if (page.database) announce(req, page.spaceId, page.id, 'props', page.version, page.parentId);
     res.json(page);
   }));
   router.get('/pages/:id/rows', wrap(async (req, res) => res.json(await P.rows(req.user, req.params.id, db()))));
