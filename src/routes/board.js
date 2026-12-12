@@ -11,11 +11,12 @@ const auth = require('../middleware/auth');
 const { requirePageAccess } = require('../middleware/page-access');
 const B = require('../board/board');
 const T = require('../board/triage');
+const R = require('../asset-requests');
 const devs = require('../devs');
 const notifier = require('../discord-notifier');
 
 const wrap = fn => (req, res) => fn(req, res).catch(err => {
-  if (!(err instanceof B.BoardError) && !(err instanceof devs.DevError)) console.error('[Board]', err);
+  if (!(err instanceof B.BoardError) && !(err instanceof devs.DevError) && !(err instanceof R.AssetRequestError)) console.error('[Board]', err);
   res.status(err.status || (err.response?.status === 400 ? 400 : 500)).json({ error: err.status ? err.message : String(err.response?.data?.error || err.message) });
 });
 const who = req => req.user?.name || req.user?.email || null;
@@ -25,6 +26,21 @@ const header = (req, name) => { try { return decodeURIComponent(req.headers[name
 function nudgeDots() {
   axios.post(`${process.env.BOT_WEBHOOK_URL || 'http://localhost:3002'}/dots-refresh`, {}, { headers: { 'x-bot-secret': process.env.BOT_SECRET }, timeout: 5000 })
     .catch(err => console.error('[Board] Could not nudge the bot:', err.code || err.message));
+}
+
+// GET / the requests; POST /:id/accept { task } | { card, name } | { newCard }; /:id/decline { reply }; /:id/reopen
+function requestRoutes({ prisma } = {}) {
+  const router = express.Router();
+  const changed = r => {
+    try { require('../events').broadcast('asset-request.changed', { id: r.id, pageId: r.pageId, status: r.status }); } catch { /* nobody listening */ }
+    return r;
+  };
+  router.use(express.json());
+  router.get('/', wrap(async (req, res) => res.json(await R.list(prisma))));
+  router.post('/:id/accept', wrap(async (req, res) => res.json(changed(await R.accept(req.params.id, req.body || {}, who(req), prisma)))));
+  router.post('/:id/decline', wrap(async (req, res) => res.json(changed(await R.decline(req.params.id, req.body?.reply, who(req), prisma)))));
+  router.post('/:id/reopen', wrap(async (req, res) => res.json(changed(await R.reopen(req.params.id, prisma)))));
+  return router;
 }
 
 function pageRouter() {
@@ -39,7 +55,10 @@ function pageRouter() {
   // Admins, and anyone with the Assets box ticked on their account (Admin > Page Access).
   router.use(auth, requirePageAccess('assets'));
 
-  router.get('/', wrap(async (req, res) => res.json(await B.board())));
+  router.get('/', wrap(async (req, res) => res.json({ ...(await B.board()), requests: { open: await R.openCount() } })));
+
+  // Assets asked for from Planning (asset-requests.js).
+  router.use('/requests', requestRoutes());
 
   // Game updates
   router.post('/updates', wrap(async (req, res) => res.status(201).json(await B.createUpdate(req.body?.name))));
@@ -198,4 +217,4 @@ function botRouter() {
   return router;
 }
 
-module.exports = { pageRouter, botRouter };
+module.exports = { pageRouter, botRouter, requestRoutes };

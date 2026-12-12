@@ -265,6 +265,52 @@ async function pathTo(r, prisma) {
   return out;
 }
 
+// A property's value in words, the way the page shows it: the choice's name, the person's, the date...
+async function inWords(prop, v, prisma) {
+  if (v === undefined || v === null || v === '' || v === false) return '';
+  const choice = id => (prop.options || []).find(o => o.id === id)?.name || '';
+  switch (prop.type) {
+    case 'select': case 'status': return choice(v);
+    case 'multi_select': return (Array.isArray(v) ? v : []).map(choice).filter(Boolean).join(', ');
+    case 'checkbox': return 'Yes';
+    case 'files': return (Array.isArray(v) ? v : []).map(f => f?.name).filter(Boolean).join(', ');
+    case 'person': {
+      const [u] = await prisma.$queryRawUnsafe(`SELECT name FROM "User" WHERE id = $1`, String(v));
+      return u?.name || '';
+    }
+    default: return String(v);
+  }
+}
+
+/**
+ * The whole way down to a page, for an asset request (asset-requests.js): its teamspace, then every
+ * page from the top to this one. A database's row carries its values in words, and the cards they
+ * point at. least: the role you need in the teamspace.
+ */
+async function trail(user, id, least = 'viewer', prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const r = await pageRow(id, prisma);
+  await need(user, r.spaceId, least, prisma);
+  const [s] = await prisma.$queryRawUnsafe(`SELECT id, name, icon FROM "PlanSpace" WHERE id = $1`, r.spaceId);
+  const chain = [];
+  for (let cur = r; cur && chain.length < 50;) {
+    chain.unshift(cur);
+    cur = cur.parentId ? (await prisma.$queryRawUnsafe(`SELECT id, "parentId", kind, title, icon, schema, props FROM "PlanPage" WHERE id = $1`, cur.parentId))[0] : null;
+  }
+  const pages = [];
+  for (const [i, p] of chain.entries()) {
+    const db = chain[i - 1]?.kind === 'database' ? json(chain[i - 1].schema) || defaultSchema() : null;
+    const values = json(p.props) || {};
+    const props = [];
+    for (const prop of db?.properties || []) {
+      const value = (await inWords(prop, values[prop.id], prisma)).slice(0, 500);
+      if (value) props.push({ name: prop.name, type: prop.type, value });
+    }
+    pages.push({ id: p.id, title: p.title, icon: p.icon || null, kind: p.kind, props, cardRefs: db ? cardRefsIn(values, db) : [] });
+  }
+  return { space: { id: s.id, name: s.name, icon: s.icon || null }, doc: json(r.doc) || [], pages };
+}
+
 async function depthOf(id, prisma) {
   let d = 0;
   for (let cur = id; cur && d <= LIMITS.depth + 1; d++) {
@@ -846,5 +892,5 @@ module.exports = {
   members, setMember, removeMember, people,
   pages, page, createPage, updatePage, duplicatePage, movePage, archivePage, trash, restorePage,
   PROP_TYPES, STATUS_GROUPS, defaultSchema, checkSchema, rows, updateSchema, setProps, uploadFile,
-  backlinks, search, cards,
+  backlinks, search, cards, trail, seesCards,
 };
