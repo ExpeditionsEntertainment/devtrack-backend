@@ -1,11 +1,16 @@
 const jwt = require('jsonwebtoken');
 const sessions = require('../sessions');
 const signin = require('../signin');
+const { isPlanner, pathOf, plannerMayOpen } = require('./planner');
 const jwtDecodeExpired = token => { try { return jwt.verify(token, process.env.JWT_SECRET, { ignoreExpiration: true }); } catch { return null; } };
 
 // A signed-in request: a valid token whose session hasn't been signed out. Each one is noted on the
 // session (when, and from which IP) for Admin's Sign-ins; see sessions.js.
 async function check(req, res, next, token) {
+  const go = () => {
+    if (!isPlanner(req.user) || plannerMayOpen(pathOf(req))) return next();
+    return res.status(403).json({ error: 'Insufficient role' });
+  };
   // A private key (scripts such as the Codex helper): it stands for its account, with no session.
   if (signin.isKey(token)) {
     let user = null;
@@ -13,7 +18,7 @@ async function check(req, res, next, token) {
     if (!user) { res.locals.accessDetail = 'Bad or removed key'; return res.status(401).json({ error: 'Invalid or removed key' }); }
     req.user = { id: user.id, email: user.email, name: user.name, role: user.role, viaKey: user.keyId };
     req.sessionId = null;
-    return next();
+    return go();
   }
   let decoded;
   try {
@@ -36,7 +41,7 @@ async function check(req, res, next, token) {
   req.user = decoded;
   req.sessionId = sid;
   sessions.touch(req, decoded, token).catch(() => {});
-  next();
+  return go();
 }
 
 function authMiddleware(req, res, next) {

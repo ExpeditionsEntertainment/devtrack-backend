@@ -100,3 +100,13 @@ test('sign-ins older than half a year are cleared', async () => {
   assert.equal(Number(await S.cleanup(prisma)), 1);
   assert.equal((await S.ofUser('u3', {}, prisma)).sessions.length, 1);
 });
+
+test('signing someone out everywhere ends all of their sessions and nobody else\'s', async () => {
+  const db = await createDb();
+  S._reset();
+  const mine = [await S.start(req('127.0.0.1', CHROME_WIN), 'a', db), await S.start(req('127.0.0.1', SAFARI_IPHONE), 'a', db)];
+  const other = await S.start(req('127.0.0.1', CHROME_WIN), 'b', db);
+  assert.equal(await S.endAll('a', 'Olive', db), 2);
+  for (const sid of mine) assert.equal(await S.isEnded(sid, db), true);
+  assert.equal(await S.isEnded(other, db), false);
+});
