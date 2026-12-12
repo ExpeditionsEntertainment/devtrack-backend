@@ -25,12 +25,16 @@
 //   GET    /search?q=                      pages and Assets cards, for the @ menu
 //   GET    /cards?refs=ASS-1,ASS-2         the cards a page mentions, as they are now
 //   GET    /cards/:ref/pages               the pages that mention a card
+//   GET    /pages/:id/asset-context?block=&at= what an asset asked for here would be for: its trail, card and update
+//   GET    /pages/:id/asset-requests       the assets asked for from this page, and where they stand
+//   POST   /asset-requests                 ask for one { pageId, blockId, at, title, details, images, noImage, updateId, cardRef }
 //
 // Every change is announced on /api/events as plan.changed { spaceId, pageId, kind }.
 
 const express = require('express');
 const auth = require('../middleware/auth');
 const P = require('../planning');
+const R = require('../asset-requests');
 
 const who = req => req.user?.name || req.user?.email || null;
 
@@ -44,10 +48,12 @@ function planningRouter({ guard = [auth], prisma } = {}) {
   const router = express.Router();
   const db = () => prisma || undefined;
   const wrap = fn => (req, res) => fn(req, res).catch(err => {
-    if (!(err instanceof P.PlanError)) console.error('[Planning]', err);
+    if (!(err instanceof P.PlanError) && !err.status) console.error('[Planning]', err);
     res.status(err.status || 500).json({ error: err.status ? err.message : 'Something went wrong. Nothing was changed.', ...(err.extra || {}) });
   });
 
+  // An asset request brings its pictures along as data URLs.
+  router.use('/asset-requests', express.json({ limit: '16mb' }));
   router.use(express.json({ limit: '3mb' }));
   router.use(...guard);
 
@@ -130,6 +136,14 @@ function planningRouter({ guard = [auth], prisma } = {}) {
     let name = 'file';
     try { name = decodeURIComponent(String(req.headers['x-file-name'] || 'file')); } catch { /* keep 'file' */ }
     res.status(201).json(await P.uploadFile(req.user, req.params.id, { data: req.body, name, type: req.headers['x-file-type'] || req.headers['content-type'] }, db()));
+  }));
+
+  router.get('/pages/:id/asset-context', wrap(async (req, res) => res.json(await R.context(req.user, req.params.id, { block: String(req.query.block || ''), at: String(req.query.at || '') }, db()))));
+  router.get('/pages/:id/asset-requests', wrap(async (req, res) => res.json(await R.ofPage(req.user, req.params.id, db()))));
+  router.post('/asset-requests', wrap(async (req, res) => {
+    const out = await R.create(req.user, req.body || {}, db());
+    try { require('../events').broadcast('asset-request.changed', { id: out.id, pageId: out.pageId, status: out.status }); } catch { /* nobody listening */ }
+    res.status(201).json(out);
   }));
 
   router.get('/people', wrap(async (req, res) => res.json(await P.people(db()))));

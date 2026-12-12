@@ -57,6 +57,7 @@ app.use('/api/models', express.json({ limit: '5mb' }));
 // A whiteboard's scene is saved whole, and its pictures come as data URLs.
 app.use('/api/whiteboards', express.json({ limit: '8mb' }));
 // A Planning page's body is saved whole.
+app.use('/api/plan/asset-requests', express.json({ limit: '16mb' })); // its pictures come as data URLs
 app.use('/api/plan', express.json({ limit: '3mb' }));
 // Feature requests carry a few pictures.
 app.use('/api/feature-requests', express.json({ limit: '16mb' }));

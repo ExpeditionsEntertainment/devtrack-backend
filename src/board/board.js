@@ -3,8 +3,8 @@
 // (everything that was on Linear came across once, see import-linear.js).
 //
 //   update     a game update ("Winter Update [6.0]") that cards are grouped under, to filter by
-//   card       a unit (Doumo, Rukia...), kind 'unit', on the Board tab; or anything else being made, kind
-//              'misc', on the Misc. tab, with what it is in "category" (Mount, Pet, Map...)
+//   card       a unit (Doumo, Rukia...), kind 'unit', on the Units tab; or anything else being made, kind
+//              'misc', on the Content tab, with what it is in "category" (Mount, Pet, Map...)
 //   task       a piece of work on a card (Animations, Mesh, Texture...), each with its own status
 //   subtask    a piece of a task, tracked on its own (Mesh › Texture, Shiny Mesh › Shiny Texture, Icons › Equipment...)
 //   status     untasked, in_progress (with the dev doing it), blocked, done
@@ -97,7 +97,7 @@ async function ensureSchema(prisma = getPrisma()) {
   for (const sql of tables) await prisma.$executeRawUnsafe(sql);
   // Images are moved out to the bucket (blobs.js).
   await blobs.ensureSchema(prisma, ['BoardImage']);
-  // What a Misc. card is ("Mount", "Pet", "Map"...), added after the table was.
+  // What a Content card is ("Mount", "Pet", "Map"...), added after the table was.
   await prisma.$executeRawUnsafe(`ALTER TABLE "BoardCard" ADD COLUMN IF NOT EXISTS "category" TEXT`);
   // A subtask's place under its task, once they've been put in order by hand (null until then).
   await prisma.$executeRawUnsafe(`ALTER TABLE "BoardCardTask" ADD COLUMN IF NOT EXISTS "position" INTEGER`);
@@ -602,7 +602,7 @@ async function checkUpdate(prisma, updateId) {
 }
 
 // tasks: [{ name, subtasks: [names] }]; left out, a unit gets UNIT_TEMPLATE and anything else starts empty.
-// A card is a unit (the Board tab) or misc (the Misc. tab: mounts, pets, maps, anything else).
+// A card is a unit (the Units tab) or misc (the Content tab: mounts, pets, maps, anything else).
 // "other" is what the page called misc before it had its own tab.
 const kindOf = v => (v == null || v === 'unit' ? 'unit' : 'misc');
 
@@ -630,7 +630,7 @@ async function updateCard(ref, body = {}, prisma = getPrisma()) {
   if ('rarity' in body) sets.rarity = RARITY(body.rarity);
   if ('element' in body) sets.element = RARITY(body.element);
   if ('category' in body) sets.category = RARITY(body.category);
-  if ('kind' in body) sets.kind = kindOf(body.kind); // moved between the Board and Misc. tabs
+  if ('kind' in body) sets.kind = kindOf(body.kind); // moved between the Units and Content tabs
   if ('notionUrl' in body) sets.notionUrl = URLISH(body.notionUrl);
   const keys = Object.keys(sets);
   if (keys.length) {
