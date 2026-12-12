@@ -9,7 +9,7 @@ const { requireRole } = require('../middleware/roles');
 const signin = require('../signin');
 
 const prisma = new PrismaClient();
-const VALID_ROLES = new Set(['owner', 'admin', 'engineer', 'qa', 'reviewer']);
+const VALID_ROLES = new Set(['owner', 'admin', 'engineer', 'qa', 'reviewer', 'planner']);
 const VALID_PAGE_ACCESS = new Set(['bugs', 'suggestions', 'expenses', 'admin', 'tasks', 'reports', 'assets', 'revenue']);
 // Pages that no longer exist. A dashboard tab still open from before may send them; drop them quietly.
 const RETIRED_PAGES = new Set(['imports']);
@@ -65,6 +65,7 @@ async function ensureUserAccessColumn() {
 function defaultPageAccess(role) {
   if (['owner', 'admin'].includes(role)) return ['bugs', 'suggestions', 'expenses', 'admin', 'tasks', 'reports', 'assets'];
   if (role === 'engineer') return ['bugs', 'suggestions', 'tasks', 'reports'];
+  if (role === 'planner') return []; // Planning and the Whiteboard, which come with the role (middleware/planner.js)
   return ['bugs'];
 }
 
@@ -261,7 +262,19 @@ router.patch('/users/:id', auth, requireRole('admin'), async (req, res) => {
       select: { id: true, email: true, name: true, role: true, createdAt: true }
     });
     user.discordId = await signin.discordIdOf(user.id);
-    if (pageAccess !== undefined) {
+    // A planner's pages come with the role, and leaving it starts again from the new role's. The role is
+    // in the token they signed in with, so they also have to sign in again.
+    const wasPlanner = target.role === 'planner';
+    const planner = user.role === 'planner';
+    if (wasPlanner !== planner) {
+      await sessions.endAll(user.id, req.user.name || 'an admin');
+      require('../events').dropUser(user.id);
+    }
+
+    if (planner || (wasPlanner && pageAccess === undefined)) {
+      user.pageAccess = defaultPageAccess(user.role);
+      await prisma.$executeRawUnsafe(`UPDATE "User" SET "pageAccess" = $1 WHERE id = $2`, user.pageAccess, user.id);
+    } else if (pageAccess !== undefined) {
       const access = Array.isArray(pageAccess) ? pageAccess.filter(page => !RETIRED_PAGES.has(page)) : pageAccess;
       if (!Array.isArray(access) || access.some(page => !VALID_PAGE_ACCESS.has(page))) {
         return res.status(400).json({ error: 'Invalid page access' });

@@ -1,3 +1,5 @@
+const { isPlanner, plannerHears } = require('./middleware/planner');
+
 const clients = new Set();
 
 // Railway cuts any request at 15 minutes, which browsers log as a network error. Ending the stream
@@ -18,7 +20,7 @@ function addClient(req, res, _next, maxMs = MAX_MS) {
   });
   res.write('\n');
 
-  const client = { res, userId: req.user?.id || null };
+  const client = { res, userId: req.user?.id || null, planner: isPlanner(req.user) };
   clients.add(client);
   send(res, 'connected', { ok: true, timestamp: new Date().toISOString() });
 
@@ -34,6 +36,7 @@ function addClient(req, res, _next, maxMs = MAX_MS) {
 function broadcast(event, payload) {
   const dead = [];
   for (const client of clients) {
+    if (client.planner && !plannerHears(event)) continue;
     try {
       send(client.res, event, payload);
     } catch (err) {
@@ -43,8 +46,17 @@ function broadcast(event, payload) {
   dead.forEach(client => clients.delete(client));
 }
 
+/** Ends someone's live updates, as when their role changes. */
+function dropUser(userId) {
+  for (const client of clients) {
+    if (client.userId !== userId) continue;
+    clients.delete(client);
+    try { client.res.end(); } catch { /* already gone */ }
+  }
+}
+
 setInterval(() => {
   broadcast('ping', { timestamp: new Date().toISOString() });
 }, 25000).unref();
 
-module.exports = { addClient, broadcast };
+module.exports = { addClient, broadcast, dropUser };

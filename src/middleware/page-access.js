@@ -9,9 +9,10 @@ const { hasRole } = require('./roles');
 
 const prisma = new PrismaClient();
 
-function requirePageAccess(page) {
+/** roles: the roles that pass without the box, besides admins. */
+function requirePageAccess(page, { roles = [] } = {}) {
   return async (req, res, next) => {
-    if (hasRole(req.user, ['admin'])) return next();
+    if (hasRole(req.user, ['admin', ...roles])) return next();
     try {
       const rows = await prisma.$queryRawUnsafe(`SELECT "pageAccess" FROM "User" WHERE id = $1`, req.user.id);
       if ((rows[0]?.pageAccess || []).includes(page)) return next();

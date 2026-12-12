@@ -99,6 +99,14 @@ async function end(sid, by, prisma = getPrisma()) {
   return Number(n) > 0;
 }
 
+/** Signs someone out everywhere. */
+async function endAll(userId, by, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const rows = await prisma.$queryRawUnsafe(`SELECT id FROM "UserSession" WHERE "userId" = $1 AND "endedAt" IS NULL`, userId);
+  for (const r of rows) await end(r.id, by, prisma);
+  return rows.length;
+}
+
 // Ended sessions, kept in memory so checking a request costs nothing. Loaded once, then added to.
 const ended = new Set();
 let endedLoaded = null;
@@ -202,4 +210,4 @@ async function cleanup(prisma = getPrisma(), now = new Date()) {
   return prisma.$executeRawUnsafe(`DELETE FROM "UserSession" WHERE "lastSeenAt" < $1`, new Date(now - KEEP_DAYS * 86400000));
 }
 
-module.exports = { ensureSchema, start, end, touch, isEnded, sidOf, summary, ofUser, cleanup, device, place, ACTIVE_MINUTES, _reset: () => { ended.clear(); endedLoaded = null; touched.clear(); } };
+module.exports = { ensureSchema, start, end, endAll, touch, isEnded, sidOf, summary, ofUser, cleanup, device, place, ACTIVE_MINUTES, _reset: () => { ended.clear(); endedLoaded = null; touched.clear(); } };
