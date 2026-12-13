@@ -493,3 +493,47 @@ test('subtasks keep the order they are dragged into; new and moved-in ones go at
   await assert.rejects(B.orderSubtasks(icons.identifier, [ref('Title'), ref('Title'), ref('Equipment'), ref('Evo Item'), banner.identifier], prisma), /once/);
   await assert.rejects(B.orderSubtasks(icons.identifier, 'nope', prisma), /new order/);
 });
+
+test('pictures of the work sent from Discord: smaller copies kept with the link, older links caught up, gone with the link', async () => {
+  const DI = require('../src/board/delivery-images');
+  const { prisma, L } = await setup();
+  const files = [
+    { name: 'art.png', url: 'https://cdn.discordapp.com/attachments/1/2/art.png?ex=a&is=b&hm=c', contentType: 'image/png', size: 9e6, width: 4000, height: 2000 },
+    { name: 'art.psd', url: 'https://cdn.discordapp.com/attachments/1/2/art.psd', contentType: 'image/vnd.adobe.photoshop', size: 10 },
+    { name: 'elsewhere.png', url: 'https://example.com/elsewhere.png', contentType: 'image/png', size: 10, width: 5, height: 5 },
+  ];
+  const fetched = [];
+  const download = async url => { fetched.push(url); return { ok: true, arrayBuffer: async () => PNG }; };
+  const { delivery } = await B.deliver(L.texture.id, { url: 'https://discord.com/channels/1/2/3', files: ['art.png'], by: 'Alex' }, prisma);
+  assert.deepEqual(await DI.pending(prisma), [], 'just sent: the bot follows up on it itself');
+  assert.deepEqual(await DI.save(delivery, { files }, prisma, download), { saved: 1 });
+  assert.equal(fetched.length, 1, 'only the picture, and only from Discord');
+  const u = new URL(fetched[0]);
+  assert.deepEqual([u.hostname, u.searchParams.get('width'), u.searchParams.get('height'), u.searchParams.get('format'), u.searchParams.get('hm')], ['media.discordapp.net', '1000', '500', 'webp', 'c']);
+  assert.deepEqual(await DI.save(delivery, { files }, prisma, download), { saved: 0, already: true }, 'never twice');
+  const texture = async () => rukiaOf(await B.board(prisma, NOW)).tasks.find(t => t.name === 'Texture');
+  let t = await texture();
+  assert.deepEqual([t.images.length, t.deliveries[0].images.map(i => [i.caption, i.width, i.height])], [0, [['art.png', 1000, 500]]], 'with the link, not among the references');
+
+  // Sent before this existed: caught up, newest first. Linear links are left alone.
+  await prisma.$executeRawUnsafe(`INSERT INTO "BoardDelivery" (id, "taskId", url, at) VALUES
+    ('old', $1, 'https://discord.com/channels/@me/5/6', now() - interval '9 days'), ('newer', $1, 'https://discord.com/channels/1/5/7', now() - interval '2 days')`, L.texture.id);
+  assert.deepEqual((await DI.pending(prisma)).map(d => d.id), ['newer', 'old']);
+  await DI.save('newer', { files: [] }, prisma, download); // the message is gone, or has no pictures
+  assert.deepEqual((await DI.pending(prisma)).map(d => d.id), ['old']);
+  // A smaller copy Discord won't make: the file as it is.
+  const small = { ...files[0], size: 100 };
+  const down = async () => ({ ok: false, status: 503 });
+  assert.deepEqual(await DI.save('old', { files: [small] }, prisma, down), { saved: 0 });
+  assert.equal((await DI.pending(prisma)).length, 1, 'tried again later');
+  await DI.save('old', { failed: true }, prisma);
+  const onlyFull = async url => (/media\./.test(url) ? { ok: false, status: 415 } : download(url));
+  assert.deepEqual(await DI.save('old', { files: [small] }, prisma, onlyFull), { saved: 1 });
+  assert.deepEqual(await DI.pending(prisma), []);
+
+  await B.removeDelivery(delivery, prisma);
+  const left = await prisma.$queryRawUnsafe(`SELECT "deliveryId" FROM "BoardImage" WHERE kind = 'sent'`);
+  assert.deepEqual(left.map(r => r.deliveryId), ['old'], 'taken off with its link');
+  await assert.rejects(DI.save('nope', { files: [] }, prisma), { status: 404 });
+  await assert.rejects(B.addImage({ issueId: L.texture.id, kind: 'sent', data: PNG }, prisma), { status: 400 });
+});

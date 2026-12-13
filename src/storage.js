@@ -18,8 +18,8 @@
 //                       keeps its text; the file's name stays on its Discord post.
 //   Planning files      uploaded to a database row; gone when the row is deleted for good.
 //
-// Kept: receipts, the .blend files, their previews, edited .blends, part textures, card images
-// and references. The cleanup runs once a day.
+// Kept: receipts, the .blend files, their previews, edited .blends, part textures, card
+// images, references and pictures of work sent to Assets. The cleanup runs once a day.
 
 const { getPrisma } = require('./assets/db');
 const B = require('./board/board');
@@ -174,7 +174,7 @@ async function report(prisma = getPrisma(), now = new Date(), { fresh = false } 
       keeps: days(r.studioFbx, 'Cleared once Studio has imported them, after') + (r.studioFbx > 0 ? '; a new one is made each time you send.' : '') },
     { key: 'rbxm', rule: 'rbxm', label: '.rbxm files', bytes: num(models.rbxm), freeable: num(rbxmFree.bytes), freeableCount: rbxmFree.n,
       keeps: days(r.rbxm, 'Cleared once the bot has posted them to Discord, after') },
-    { key: 'refs', label: 'Card images and references', bytes: num(imgs.refs), count: imgs.refsCount, freeable: 0, keeps: 'Kept.' },
+    { key: 'refs', label: 'Card images, references and work sent to Assets', bytes: num(imgs.refs), count: imgs.refsCount, freeable: 0, keeps: 'Kept.' },
     { key: 'receipts', label: 'Receipts', bytes: use?.kinds.receipts?.bytes || 0, count: use?.kinds.receipts?.count || 0, freeable: 0, keeps: 'Kept.' },
   ];
   // Files still inside the database (waiting to be moved, or no bucket set up).
