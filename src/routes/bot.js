@@ -286,6 +286,16 @@ router.post('/report', botAuth, upload.array('attachments', 10), async (req, res
   }
 });
 
+// GET /api/bot/dev-tags: the names that count as dev tags, as edited from the bug queue.
+router.get('/dev-tags', botAuth, async (req, res) => {
+  try {
+    res.json({ names: await devTags.listNames(prisma) });
+  } catch (err) {
+    console.error('[Bot] Dev tag names failed:', err.message);
+    res.status(500).json({ error: 'Could not load the dev tags' });
+  }
+});
+
 // POST /api/bot/dev-tags { items: [{ threadId, devTags }] }
 // The bot sends the dev-name tags on forum posts: when a post's tags change,
 // and for every post it can see when it starts.

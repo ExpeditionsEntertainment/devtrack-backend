@@ -25,3 +25,19 @@ test('dev tags are saved per forum post, and only changes are reported', async (
   assert.deepEqual(await devTags.setForThreads(prisma, [{ threadId: 't1', devTags: [] }, { threadId: '', devTags: ['Vaayu'] }]), ['r1']);
   assert.deepEqual(await tagsOf('r1'), []);
 });
+
+test('the dev names can be added to and taken off, and the first four are only filled in once', async () => {
+  const prisma = await createDb();
+  assert.deepEqual(await devTags.listNames(prisma), ['Bryan', 'Ricky', 'Vaayu', 'Yose']);
+  assert.deepEqual(await devTags.addName(prisma, '  Udi ', 'Olive'), ['Bryan', 'Ricky', 'Udi', 'Vaayu', 'Yose']);
+  await assert.rejects(devTags.addName(prisma, 'udi'), { status: 409, message: 'Udi is already on the list' });
+  await assert.rejects(devTags.addName(prisma, '  '), { status: 400 });
+  await assert.rejects(devTags.addName(prisma, { name: 'x' }), { status: 400 });
+  await assert.rejects(devTags.addName(prisma, 'x'.repeat(21)), { status: 400 });
+  assert.deepEqual(await devTags.removeName(prisma, 'yose'), ['Bryan', 'Ricky', 'Udi', 'Vaayu']);
+  // A restart: the same database through a new client does not bring Yose back.
+  const again = { ...prisma };
+  assert.deepEqual(await devTags.listNames(again), ['Bryan', 'Ricky', 'Udi', 'Vaayu']);
+  for (const n of ['Bryan', 'Ricky', 'Udi', 'Vaayu']) await devTags.removeName(again, n);
+  assert.deepEqual(await devTags.listNames({ ...prisma }), []);
+});

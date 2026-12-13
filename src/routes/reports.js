@@ -458,6 +458,21 @@ router.post('/resume', auth, requireRole('admin', 'engineer'), async (req, res) 
   }
 });
 
+// The dev names the bug queue filters by: GET lists them, POST { name } adds one,
+// DELETE /:name takes one off. Each answers with the list as it now is.
+const devTagNames = work => async (req, res) => {
+  try {
+    res.json({ names: await work(req) });
+  } catch (err) {
+    if (err instanceof devTags.DevTagError) return res.status(err.status).json({ error: err.message });
+    console.error('[Dev tags]', err.message);
+    res.status(500).json({ error: 'The dev tags did not load or save' });
+  }
+};
+router.get('/dev-tags', auth, devTagNames(() => devTags.listNames(prisma)));
+router.post('/dev-tags', auth, requireRole('admin', 'engineer'), devTagNames(req => devTags.addName(prisma, req.body?.name, req.user.name)));
+router.delete('/dev-tags/:name', auth, requireRole('admin', 'engineer'), devTagNames(req => devTags.removeName(prisma, req.params.name)));
+
 // GET /api/reports/:id
 router.get('/:id', auth, async (req, res) => {
   try {
