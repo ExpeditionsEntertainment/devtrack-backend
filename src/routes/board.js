@@ -10,6 +10,7 @@ const axios = require('axios');
 const auth = require('../middleware/auth');
 const { requirePageAccess } = require('../middleware/page-access');
 const B = require('../board/board');
+const DI = require('../board/delivery-images');
 const T = require('../board/triage');
 const R = require('../asset-requests');
 const devs = require('../devs');
@@ -207,10 +208,13 @@ function botRouter() {
   router.post('/deliver', wrap(async (req, res) => {
     let dev = null;
     if (req.body?.discordUserId) dev = await devs.forDiscord(req.body.discordUserId, req.body.name);
-    const { task, was } = await B.deliver(req.body?.task, { url: req.body?.url, files: req.body?.files, note: req.body?.note, devId: dev?.id, devName: req.body?.name, by: req.body?.by });
+    const { task, was, delivery } = await B.deliver(req.body?.task, { url: req.body?.url, files: req.body?.files, note: req.body?.note, devId: dev?.id, devName: req.body?.name, by: req.body?.by });
     nudgeDots();
-    res.json({ task: { identifier: task.identifier, label: `${task.cardName} › ${task.name}` }, was, dev: dev?.name || null });
+    res.json({ task: { identifier: task.identifier, label: `${task.cardName} › ${task.name}` }, was, dev: dev?.name || null, delivery });
   }));
+  // The pictures that came with those links (delivery-images.js): the ones still to fetch, and what the bot found.
+  router.get('/delivery-images', wrap(async (req, res) => res.json({ deliveries: await DI.pending() })));
+  router.post('/delivery-images/:id', wrap(async (req, res) => res.json(await DI.save(req.params.id, req.body || {}))));
   router.get('/deliveries', wrap(async (req, res) => res.json(await B.deliveriesOf(req.query.task))));
   // For the dots: each dev and what they have in progress.
   router.get('/working', wrap(async (req, res) => res.json({ devs: await B.working() })));

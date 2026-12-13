@@ -97,6 +97,10 @@ async function ensureSchema(prisma = getPrisma()) {
   for (const sql of tables) await prisma.$executeRawUnsafe(sql);
   // Images are moved out to the bucket (blobs.js).
   await blobs.ensureSchema(prisma, ['BoardImage']);
+  // Pictures of the work sent from Discord (delivery-images.js).
+  await prisma.$executeRawUnsafe(`ALTER TABLE "BoardImage" ADD COLUMN IF NOT EXISTS "deliveryId" TEXT`);
+  await prisma.$executeRawUnsafe(`ALTER TABLE "BoardDelivery" ADD COLUMN IF NOT EXISTS "imagesAt" TIMESTAMP`);
+  await prisma.$executeRawUnsafe(`ALTER TABLE "BoardDelivery" ADD COLUMN IF NOT EXISTS "imageTries" INTEGER NOT NULL DEFAULT 0`);
   // What a Content card is ("Mount", "Pet", "Map"...), added after the table was.
   await prisma.$executeRawUnsafe(`ALTER TABLE "BoardCard" ADD COLUMN IF NOT EXISTS "category" TEXT`);
   // A subtask's place under its task, once they've been put in order by hand (null until then).
@@ -210,10 +214,11 @@ function sniff(buf) {
 }
 
 // kind: 'base' (a card's image; one per card, a new one replaces it), 'ref' (a reference image),
-// 'msg' (an image from a Discord message, kept for the updates list until it's used or dropped)
-async function addImage({ issueId, kind = 'ref', data, width, height, caption, sourceUrl, by }, prisma = getPrisma()) {
+// 'msg' (an image from a Discord message, kept for the updates list until it's used or dropped),
+// 'sent' (a picture of the work sent with "Send to Assets"; deliveryId: the link it came with)
+async function addImage({ issueId, deliveryId, kind = 'ref', data, width, height, caption, sourceUrl, by }, prisma = getPrisma()) {
   await ensureSchema(prisma);
-  if (!['base', 'ref', 'msg'].includes(kind)) throw new BoardError(400, 'kind must be base, ref or msg');
+  if (!['base', 'ref', 'msg', 'sent'].includes(kind) || (kind === 'sent') !== !!deliveryId) throw new BoardError(400, 'kind must be base, ref or msg');
   if (!Buffer.isBuffer(data) || !data.length) throw new BoardError(400, 'No image');
   if (data.length > MAX_IMAGE) throw new BoardError(413, 'That image is over 8 MB');
   const mime = sniff(data);
@@ -221,10 +226,10 @@ async function addImage({ issueId, kind = 'ref', data, width, height, caption, s
   if (kind !== 'msg' && !issueId) throw new BoardError(400, 'Which card or task is it for?');
   if (kind === 'base') await prisma.$executeRawUnsafe(`DELETE FROM "BoardImage" WHERE "issueId" = $1 AND kind = 'base'`, issueId);
   const id = newId();
-  await prisma.$executeRawUnsafe(`INSERT INTO "BoardImage" (id, "issueId", kind, mime, data, width, height, caption, "sourceUrl", by)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, id, issueId || null, kind, mime, data,
+  await prisma.$executeRawUnsafe(`INSERT INTO "BoardImage" (id, "issueId", kind, mime, data, width, height, caption, "sourceUrl", by, "deliveryId")
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`, id, issueId || null, kind, mime, data,
   Number.isFinite(width) ? Math.round(width) : null, Number.isFinite(height) ? Math.round(height) : null,
-  caption ? String(caption).slice(0, 200) : null, sourceUrl || null, by || null);
+  caption ? String(caption).slice(0, 200) : null, sourceUrl || null, by || null, deliveryId || null);
   return { id, url: imageUrl(id), kind, issueId: issueId || null };
 }
 
@@ -300,16 +305,20 @@ async function board(prisma = getPrisma(), now = new Date()) {
   const set = await settings(prisma);
   const { list: devList, byName, byId } = await roster(prisma);
   const { cards: cardRows, tasks: taskRows, updates } = await rows(prisma);
-  const images = await prisma.$queryRawUnsafe(`SELECT id, "issueId", kind, caption, width, height, "createdAt" FROM "BoardImage" WHERE kind <> 'msg' ORDER BY "createdAt"`);
+  const images = await prisma.$queryRawUnsafe(`SELECT id, "issueId", "deliveryId", kind, caption, width, height, "createdAt" FROM "BoardImage" WHERE kind <> 'msg' ORDER BY "createdAt"`);
   const notes = new Map((await prisma.$queryRawUnsafe(`SELECT "issueId", text, by, "updatedAt" FROM "BoardNote"`)).map(n => [n.issueId, n]));
   const last = new Map((await prisma.$queryRawUnsafe(`SELECT DISTINCT ON ("issueId", kind) "issueId", kind, text, url, by, at FROM "BoardActivity"
     ORDER BY "issueId", kind, at DESC`)).map(a => [`${a.issueId}:${a.kind}`, a]));
+  // By card or task, and the ones that came with a link from Discord by link.
+  const imgsOf = new Map();
+  for (const im of images) {
+    const key = im.kind === 'sent' ? im.deliveryId : im.issueId;
+    imgsOf.set(key, [...(imgsOf.get(key) || []), { id: im.id, url: imageUrl(im.id), kind: im.kind, caption: im.caption, width: im.width, height: im.height }]);
+  }
   const deliveries = new Map();
   for (const d of await prisma.$queryRawUnsafe(`SELECT * FROM "BoardDelivery" ORDER BY at`)) {
-    deliveries.set(d.taskId, [...(deliveries.get(d.taskId) || []), { id: d.id, url: d.url, files: json(d.files), note: d.note, devName: d.devName, by: d.by, at: d.at }]);
+    deliveries.set(d.taskId, [...(deliveries.get(d.taskId) || []), { id: d.id, url: d.url, files: json(d.files), note: d.note, devName: d.devName, by: d.by, at: d.at, images: imgsOf.get(d.id) || [] }]);
   }
-  const imgsOf = new Map();
-  for (const im of images) imgsOf.set(im.issueId, [...(imgsOf.get(im.issueId) || []), { id: im.id, url: imageUrl(im.id), kind: im.kind, caption: im.caption, width: im.width, height: im.height }]);
   const kids = new Map();
   for (const t of taskRows) if (t.parentId) kids.set(t.parentId, [...(kids.get(t.parentId) || []), t]);
   const blocks = new Map((await prisma.$queryRawUnsafe(`SELECT DISTINCT ON ("taskId") "taskId", reason, "from", by, at FROM "BoardBlock"
@@ -680,8 +689,9 @@ async function deliver(ref, { url, files = [], note, devId, devName, by } = {}, 
   const { byId } = await roster(prisma);
   const dev = devId ? byId.get(devId) : null;
   const name = dev?.name || (devName ? String(devName).slice(0, 80) : null);
+  const id = newId();
   await prisma.$executeRawUnsafe(`INSERT INTO "BoardDelivery" (id, "taskId", url, files, note, "devName", by) VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7)`,
-    newId(), t.id, url, JSON.stringify((Array.isArray(files) ? files : []).slice(0, 10).map(f => String(f).slice(0, 120))), note ? String(note).slice(0, 1000) : null, name, by || null);
+    id, t.id, url, JSON.stringify((Array.isArray(files) ? files : []).slice(0, 10).map(f => String(f).slice(0, 120))), note ? String(note).slice(0, 1000) : null, name, by || null);
   // Someone who isn't on it yet gets it: their name is on the delivery, so it's theirs.
   if (dev && t.devId !== dev.id) {
     await prisma.$executeRawUnsafe(`UPDATE "BoardCardTask" SET "devId" = $2, "devName" = $3, "startedAt" = COALESCE("startedAt", now()) WHERE id = $1`, t.id, dev.id, dev.name);
@@ -695,11 +705,12 @@ async function deliver(ref, { url, files = [], note, devId, devName, by } = {}, 
     await prisma.$executeRawUnsafe(`UPDATE "BoardCardTask" SET status = 'done', "completedAt" = now(), "updatedAt" = now() WHERE id = $1`, t.id);
     await event(prisma, t.id, was, 'done', name, by);
   }
-  return { task: await findTask(t.id, prisma), was };
+  return { task: await findTask(t.id, prisma), was, delivery: id };
 }
 
 async function removeDelivery(id, prisma = getPrisma()) {
   await ensureSchema(prisma);
+  await prisma.$executeRawUnsafe(`DELETE FROM "BoardImage" WHERE "deliveryId" = $1`, id);
   await prisma.$executeRawUnsafe(`DELETE FROM "BoardDelivery" WHERE id = $1`, id);
 }
 
