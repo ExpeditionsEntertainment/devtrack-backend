@@ -105,7 +105,7 @@ function pageRouter() {
   // tab), mentioning them. Not a DM.
   router.post('/items/:ref/ping', wrap(async (req, res) => {
     const b = await B.board();
-    const all = b.cards.flatMap(u => u.tasks.flatMap(t => [t, ...t.subtasks].map(a => ({ unit: u, task: t, x: a }))));
+    const all = b.cards.flatMap(u => u.tasks.flatMap(t => B.itemsOf(t).map(({ x }) => ({ unit: u, task: t, x }))));
     const hit = all.find(a => a.x.identifier === req.params.ref || a.x.id === req.params.ref);
     if (!hit) throw new B.BoardError(404, 'No such task');
     const dev = hit.x.dev;

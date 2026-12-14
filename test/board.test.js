@@ -131,7 +131,8 @@ test('new cards start from the unit template; tasks and subtasks can be added, r
 
   const icons = doumo.tasks.find(t => t.name === 'Icons');
   const title = await B.addTask(card.id, { name: 'Title Card', parentId: icons.id }, 'Alex', prisma);
-  await assert.rejects(B.addTask(card.id, { name: 'Deeper', parentId: title.id }, 'Alex', prisma), /subtasks of its own/);
+  const deeper = await B.addTask(card.id, { name: 'Deeper', parentId: title.id }, 'Alex', prisma);
+  await assert.rejects(B.addTask(card.id, { name: 'Deepest', parentId: deeper.id }, 'Alex', prisma), /subtasks of its own/);
   await B.renameTask(title.identifier, 'Title', 'Alex', prisma);
   const extra = await B.addTask(card.id, { name: 'Emotes' }, 'Alex', prisma);
   b = await B.board(prisma, NOW);
@@ -448,6 +449,36 @@ test('Misc. cards: anything that isn\'t a unit (a mount, a pet), with what it is
   wolf = (await B.board(prisma, NOW)).cards.find(c => c.id === mount.id);
   assert.deepEqual([wolf.kind, wolf.category], ['misc', 'Pet']);
   assert.equal(wolf.tasks.length, 2, 'moving keeps its tasks');
+});
+
+test('a subtask has subtasks of its own: shown, counted, listed for its dev, and gone with what they are under', async () => {
+  const { prisma } = await setup();
+  const card = await B.createCard({ name: 'Gil', tasks: [{ name: 'Concept Art', subtasks: ['Base Art'] }] }, 'Alex', prisma);
+  const gil = async () => (await B.board(prisma, NOW)).cards.find(c => c.id === card.id);
+  const art = (await gil()).tasks[0], base = art.subtasks[0];
+  const hands = await B.addTask(card.id, { name: 'Hands', parentId: base.identifier }, 'Alex', prisma);
+  const face = await B.addTask(card.id, { name: 'Face', parentId: base.identifier }, 'Alex', prisma);
+  await B.orderSubtasks(base.identifier, [face.identifier, hands.identifier], prisma);
+  const dev = (await B.board(prisma, NOW)).devs[0];
+  await B.setStatus(base.identifier, 'in_progress', dev.id, 'Alex', prisma);
+  await B.setStatus(hands.identifier, 'in_progress', dev.id, 'Alex', prisma);
+
+  let u = await gil();
+  assert.deepEqual(u.tasks[0].subtasks[0].subtasks.map(s => [s.name, s.status]), [['Face', 'untasked'], ['Hands', 'in_progress']]);
+  assert.equal(u.counts.total, 4);
+  assert.equal(u.counts.in_progress, 2);
+  const onIt = (await B.board(prisma, NOW)).devs.find(d => d.id === dev.id).working.map(w => w.task);
+  assert.ok(onIt.includes('Concept Art › Base Art › Hands'), onIt.join(', '));
+  const listed = (await B.tasksOf(dev.id, prisma, NOW)).map(t => t.label);
+  assert.ok(listed.includes('Gil › Concept Art › Base Art › Face'), 'open ones under their work');
+
+  // One with its own subtasks can't go under another, and nothing goes under a subtask's subtask.
+  await assert.rejects(B.moveTask(hands.identifier, face.identifier, 'Alex', prisma), /subtasks of its own/);
+  await B.removeTask(art.identifier, prisma);
+  u = await gil();
+  assert.equal(u.counts.total, 0);
+  const [{ n }] = await prisma.$queryRawUnsafe(`SELECT count(*)::int AS n FROM "BoardCardTask" WHERE "cardId" = $1`, card.id);
+  assert.equal(n, 0, 'every level is deleted');
 });
 
 test('a task moves under another on its card, and back out', async () => {

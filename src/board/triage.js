@@ -144,8 +144,7 @@ function boardText(b) {
   const statusOf = x => (x.status === 'blocked' ? `blocked${x.blocked?.reason ? ` (${x.blocked.reason.replace(/\s+/g, ' ')})` : ''}` : x.status.replace('_', ' '));
   for (const u of b.cards) {
     for (const t of u.tasks) {
-      for (const x of [t, ...t.subtasks]) {
-        const label = x === t ? t.name : `${t.name} › ${x.name}`;
+      for (const { x, label } of B.itemsOf(t)) {
         lines.push(`${x.identifier} | ${u.name} › ${label} | ${statusOf(x)} | ${x.devName || '-'} | ${x.status === 'in_progress' && x.startedAt ? day(x.startedAt) : '-'}`);
       }
     }
@@ -177,7 +176,7 @@ async function triage(prisma = getPrisma(), ask = askClaude) {
     }
     const b = await B.board(prisma);
     const ids = new Set(msgs.map(m => m.id));
-    const byIdent = new Map(b.cards.flatMap(u => u.tasks.flatMap(t => [t, ...t.subtasks])).map(x => [x.identifier, x]));
+    const byIdent = new Map(b.cards.flatMap(u => u.tasks.flatMap(B.itemsOf)).map(({ x }) => [x.identifier, x]));
     const roster = new Set(b.devs.map(d => d.name));
     let suggestions = [], error = null, model = null;
     try {
@@ -289,15 +288,15 @@ async function digest(prisma = getPrisma(), send = notifier.boardDigest, now = n
   const lastSent = await B.getMeta('digest', prisma);
   if (!force && (!s.digestDm || local.hour < s.digestHour || lastSent?.date === local.date)) return null;
   const b = await B.board(prisma, now);
-  const stale = b.cards.flatMap(u => u.tasks.flatMap(t => [t, ...t.subtasks].filter(x => x.needsCheckin).map(x => ({
-    unit: u.name, task: x === t ? t.name : `${t.name} › ${x.name}`, dev: x.devName, days: Math.floor(x.quietDays),
+  const stale = b.cards.flatMap(u => u.tasks.flatMap(B.itemsOf).filter(({ x }) => x.needsCheckin).map(({ x, label }) => ({
+    unit: u.name, task: label, dev: x.devName, days: Math.floor(x.quietDays),
     url: `${DASHBOARD()}/assets/?item=${encodeURIComponent(x.identifier)}`,
-  })))).sort((a, b2) => b2.days - a.days);
+  }))).sort((a, b2) => b2.days - a.days);
   // Blocked ones, longest first: each waits on somebody to clear it.
-  const blocked = b.cards.flatMap(u => u.tasks.flatMap(t => [t, ...t.subtasks].filter(x => x.status === 'blocked').map(x => ({
-    unit: u.name, task: x === t ? t.name : `${t.name} › ${x.name}`, dev: x.devName, reason: x.blocked?.reason || '', days: Math.floor(x.blocked?.days || 0),
+  const blocked = b.cards.flatMap(u => u.tasks.flatMap(B.itemsOf).filter(({ x }) => x.status === 'blocked').map(({ x, label }) => ({
+    unit: u.name, task: label, dev: x.devName, reason: x.blocked?.reason || '', days: Math.floor(x.blocked?.days || 0),
     url: `${DASHBOARD()}/assets/?item=${encodeURIComponent(x.identifier)}`,
-  })))).sort((a, b2) => b2.days - a.days);
+  }))).sort((a, b2) => b2.days - a.days);
   const payload = {
     date: local.date, stale, blocked, updates: b.inbox.open,
     url: `${DASHBOARD()}/assets/?show=checkin`, blockedUrl: `${DASHBOARD()}/assets/?show=blocked`, updatesUrl: `${DASHBOARD()}/assets/?show=updates`,
