@@ -6,7 +6,8 @@
 //   card       a unit (Doumo, Rukia...), kind 'unit', on the Units tab; or anything else being made, kind
 //              'misc', on the Content tab, with what it is in "category" (Mount, Pet, Map...)
 //   task       a piece of work on a card (Animations, Mesh, Texture...), each with its own status
-//   subtask    a piece of a task, tracked on its own (Mesh › Texture, Shiny Mesh › Shiny Texture, Icons › Equipment...)
+//   subtask    a piece of a task, tracked on its own (Mesh › Texture, Shiny Mesh › Shiny Texture, Icons › Equipment...),
+//              which can have subtasks too (Concept Art › Base Art › Hands), and that's as deep as it goes
 //   status     untasked, in_progress (with the dev doing it), blocked, done
 //   block      why a task is blocked, and what unblocked it: a reason is needed to block one,
 //              and a resolution to move it on again (BoardBlock keeps every block, for the history)
@@ -341,15 +342,15 @@ async function board(prisma = getPrisma(), now = new Date()) {
       images: imgsOf.get(t.id) || [], notes: notes.get(t.id)?.text || '', deliveries: sent,
       blocked: t.status === 'blocked' ? blockOf(blocks.get(t.id), t, now) : null,
     };
-    if (depth === 2) out.position = t.position ?? null;
-    if (depth === 1) out.subtasks = (kids.get(t.id) || []).map(s => item(s, 2)).sort(bySubtaskOrder);
+    if (depth > 1) out.position = t.position ?? null;
+    if (depth < DEPTH) out.subtasks = (kids.get(t.id) || []).map(s => item(s, depth + 1)).sort(bySubtaskOrder);
     return out;
   };
 
   const updateName = new Map(updates.map(u => [u.id, u.name]));
   const cards = cardRows.map(c => {
     const tasks = taskRows.filter(t => t.cardId === c.id && !t.parentId).map(t => item(t, 1)).sort(byBoardOrder);
-    const all = tasks.flatMap(t => [t, ...t.subtasks]);
+    const all = tasks.flatMap(itemsOf).map(i => i.x);
     const cardImages = imgsOf.get(c.id) || [];
     return {
       id: c.id, identifier: c.identifier, name: c.name, kind: c.kind,
@@ -361,15 +362,15 @@ async function board(prisma = getPrisma(), now = new Date()) {
       counts: { ...countOf(all), total: all.length },
     };
   });
-  const everything = cards.flatMap(c => c.tasks.flatMap(t => [t, ...t.subtasks]));
+  const everything = cards.flatMap(c => c.tasks.flatMap(itemsOf)).map(i => i.x);
 
   // The Developers tab: who's on what, and who's gone quiet.
   const seen = new Map((await prisma.$queryRawUnsafe(`SELECT "authorId", MAX("postedAt") AS at FROM "BoardMessage" GROUP BY "authorId"`)).map(r => [r.authorId, r.at]));
   const devsOut = devList.map(d => {
-    const mine = cards.flatMap(c => c.tasks.flatMap(t => [t, ...t.subtasks].filter(x => x.devId === d.id).map(x => ({
-      id: x.id, identifier: x.identifier, card: c.name, cardId: c.id, task: x === t ? t.name : `${t.name} › ${x.name}`, status: x.status,
+    const mine = cards.flatMap(c => c.tasks.flatMap(itemsOf).filter(({ x }) => x.devId === d.id).map(({ x, label }) => ({
+      id: x.id, identifier: x.identifier, card: c.name, cardId: c.id, task: label, status: x.status,
       startedAt: x.startedAt, completedAt: x.completedAt, needsCheckin: x.needsCheckin, blocked: x.blocked,
-    }))));
+    })));
     const working = mine.filter(x => x.status === 'in_progress');
     const lastSeen = [d.discordUserId && seen.get(d.discordUserId), ...mine.map(x => x.completedAt || x.startedAt)].filter(Boolean)
       .map(x => new Date(x)).sort((a, b) => b - a)[0] || null;
@@ -391,6 +392,15 @@ async function board(prisma = getPrisma(), now = new Date()) {
     imported: await getMeta('linearImport', prisma),
   };
 }
+
+// How deep a card's work goes: a task, its subtasks, and theirs.
+const DEPTH = 3;
+// A task off the board and everything under it, each with its name from the task down ("Concept Art › Base Art › Hands").
+const itemsOf = t => walk(t, '');
+const walk = (x, above) => {
+  const label = above ? `${above} › ${x.name}` : x.name;
+  return [{ x, label }, ...(x.subtasks || []).flatMap(s => walk(s, label))];
+};
 
 // How many of each status, and how many need a check-in.
 const countOf = list => ({
@@ -432,7 +442,8 @@ async function labels(prisma = getPrisma()) {
   const task = new Map(tasks.map(t => [t.id, t]));
   return tasks.map(t => {
     const parent = t.parentId ? task.get(t.parentId) : null;
-    return { ...t, card: card.get(t.cardId), parent, label: [card.get(t.cardId)?.name, parent?.name, t.name].filter(Boolean).join(' › ') };
+    const top = parent?.parentId ? task.get(parent.parentId) : null;
+    return { ...t, card: card.get(t.cardId), parent, label: [card.get(t.cardId)?.name, top?.name, parent?.name, t.name].filter(Boolean).join(' › ') };
   });
 }
 
@@ -457,10 +468,8 @@ async function tasksOf(devId, prisma = getPrisma(), now = new Date()) {
   const recent = t => ['in_progress', 'blocked'].includes(t.status) || (t.status === 'done' && t.completedAt && daysSince(t.completedAt, now) <= 14);
   const mine = all.filter(t => t.devId === devId && recent(t)).sort((a, b) => RANK[a.status] - RANK[b.status] || a.label.localeCompare(b.label));
   const out = [];
-  for (const t of mine) {
-    if (!out.includes(t)) out.push(t);
-    for (const s of all.filter(x => x.parentId === t.id && x.status !== 'done')) if (!out.includes(s)) out.push(s);
-  }
+  const open = id => all.filter(x => x.parentId === id).flatMap(s => [...(s.status !== 'done' ? [s] : []), ...open(s.id)]);
+  for (const t of mine) for (const x of [t, ...open(t.id)]) if (!out.includes(x)) out.push(x);
   return out.slice(0, 25).map(pick);
 }
 
@@ -536,6 +545,12 @@ async function renameTask(ref, name, by, prisma = getPrisma()) {
   return findTask(t.id, prisma);
 }
 
+// Whether something can go under a task: not when it's a subtask's subtask already.
+async function canHold(t, prisma) {
+  if (!t.parentId) return;
+  if ((await findTask(t.parentId, prisma)).parentId) throw new BoardError(400, `${t.name} is a subtask of a subtask, so it can't have subtasks of its own`);
+}
+
 // Moves a task under another task on the same card (a subtask), or with no parent back to the card (a task).
 // A task with subtasks of its own can't become a subtask: move those first.
 async function moveTask(ref, parentRef, by, prisma = getPrisma()) {
@@ -545,7 +560,7 @@ async function moveTask(ref, parentRef, by, prisma = getPrisma()) {
     const p = await findTask(parentRef, prisma);
     if (p.id === t.id) throw new BoardError(400, 'A task can\'t go under itself');
     if (p.cardId !== t.cardId) throw new BoardError(400, 'That task is on another card');
-    if (p.parentId) throw new BoardError(400, 'A subtask can\'t have subtasks of its own');
+    await canHold(p, prisma);
     const [{ n }] = await prisma.$queryRawUnsafe(`SELECT count(*)::int AS n FROM "BoardCardTask" WHERE "parentId" = $1`, t.id);
     if (n) throw new BoardError(400, `${t.name} has subtasks of its own: move them first`);
     parentId = p.id;
@@ -576,7 +591,7 @@ async function addTask(cardRef, { name, parentId } = {}, by, prisma = getPrisma(
   if (parentId) {
     parent = await findTask(parentId, prisma);
     if (parent.cardId !== c.id) throw new BoardError(400, 'That task is on another card');
-    if (parent.parentId) throw new BoardError(400, 'A subtask can\'t have subtasks of its own');
+    await canHold(parent, prisma);
   }
   const id = newId();
   await prisma.$executeRawUnsafe(`INSERT INTO "BoardCardTask" (id, identifier, "cardId", "parentId", name) VALUES ($1, $2, $3, $4, $5)`,
@@ -586,7 +601,9 @@ async function addTask(cardRef, { name, parentId } = {}, by, prisma = getPrisma(
 
 async function removeTask(ref, prisma = getPrisma()) {
   const t = await findTask(ref, prisma);
-  const ids = [t.id, ...(await prisma.$queryRawUnsafe(`SELECT id FROM "BoardCardTask" WHERE "parentId" = $1`, t.id)).map(r => r.id)];
+  // With everything under it.
+  const ids = (await prisma.$queryRawUnsafe(`WITH RECURSIVE under AS (SELECT id FROM "BoardCardTask" WHERE id = $1
+    UNION SELECT k.id FROM "BoardCardTask" k JOIN under u ON k."parentId" = u.id) SELECT id FROM under`, t.id)).map(r => r.id);
   await prisma.$executeRawUnsafe(`DELETE FROM "BoardCardTask" WHERE id = ANY($1::text[])`, ids);
   await prisma.$executeRawUnsafe(`DELETE FROM "BoardDelivery" WHERE "taskId" = ANY($1::text[])`, ids);
   await prisma.$executeRawUnsafe(`DELETE FROM "BoardImage" WHERE "issueId" = ANY($1::text[])`, ids);
@@ -738,7 +755,7 @@ async function working(prisma = getPrisma()) {
 
 module.exports = {
   ensureSchema, settings, setSettings, getMeta, setMeta, start, board, roster, findTask, findCard, idOf,
-  setStatus, renameTask, addTask, removeTask, createCard, updateCard, archiveCard,
+  itemsOf, setStatus, renameTask, addTask, removeTask, createCard, updateCard, archiveCard,
   createUpdate, renameUpdate, removeUpdate, deliver, removeDelivery, deliveriesOf, history, search, tasksOf, working,
   addImage, useImage, image, removeImage, imageUrl, setNotes, addActivity, nextIdentifier, moveTask, orderSubtasks,
   BoardError, DEFAULTS, UNIT_TEMPLATE, STATUSES, byBoardOrder, orderOf,
