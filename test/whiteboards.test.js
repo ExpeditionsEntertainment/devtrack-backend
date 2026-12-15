@@ -174,6 +174,12 @@ test('the routes: signed in with the Assets page, and every change announced', a
   assert.deepEqual([board.body.version, board.body.elements.length, board.body.fileIds], [1, 1, ['f1']]);
   assert.equal((await call('PATCH', `/${id}`, { name: '' })).status, 400);
   assert.equal((await call('PATCH', `/${id}`, { name: 'Roadmap 2' })).body.name, 'Roadmap 2');
+  const project = await call('POST', '/projects', { name: 'Launch' });
+  assert.equal(project.status, 201);
+  assert.equal((await call('PATCH', `/${id}`, { projectId: project.body.id })).body.projectId, project.body.id);
+  assert.deepEqual((await call('GET', '/projects')).body.map(p => [p.name, p.boards]), [['Launch', 1]]);
+  assert.equal((await call('PATCH', `/projects/${project.body.id}`, { name: 'Launch week' })).body.name, 'Launch week');
+  assert.equal((await call('DELETE', `/projects/${project.body.id}`)).status, 200);
   assert.equal((await call('PUT', `/${id}/preview`, { dataURL: PNG })).status, 200);
   assert.equal((await call('DELETE', `/${id}`)).status, 200);
   assert.equal((await call('GET', `/${id}`)).status, 404);
@@ -184,6 +190,33 @@ test('the routes: signed in with the Assets page, and every change announced', a
   assert.equal(wide.status, 200);
 
   assert.deepEqual(heard.filter(([e]) => e === 'whiteboard.changed').map(([, kind]) => kind),
-    ['created', 'scene', 'name', 'preview', 'removed', 'created', 'scene']);
+    ['created', 'scene', 'name', 'projects', 'name', 'projects', 'projects', 'preview', 'removed', 'created', 'scene']);
   assert.ok(heard.every(([, , by]) => by === 'Ada Admin'));
+});
+
+test('projects group boards; deleting one leaves its boards in none', async () => {
+  const prisma = await createDb();
+  const game = await W.createProject('  Anime   Expeditions ', 'Ada', prisma);
+  assert.equal(game.name, 'Anime Expeditions');
+  await assert.rejects(W.createProject('anime expeditions', 'Ada', prisma), { status: 409 });
+  await assert.rejects(W.createProject('', 'Ada', prisma), { status: 400 });
+
+  const a = await W.create('Unit refs', 'Ada', prisma, game.id);
+  const b = await W.create('Loose ideas', 'Ada', prisma);
+  assert.deepEqual([a.projectId, b.projectId], [game.id, null]);
+  await assert.rejects(W.create('Lost', 'Ada', prisma, 'nope'), { status: 400 });
+
+  // Moving keeps the name; renaming keeps the project.
+  assert.equal((await W.rename(b.id, { projectId: game.id }, prisma)).projectId, game.id);
+  const renamed = await W.rename(b.id, { name: 'Still loose' }, prisma);
+  assert.deepEqual([renamed.name, renamed.projectId], ['Still loose', game.id]);
+  assert.equal((await W.rename(b.id, { projectId: null }, prisma)).projectId, null);
+  await assert.rejects(W.rename(b.id, {}, prisma), { status: 400 });
+
+  assert.deepEqual((await W.projects(prisma)).map(p => [p.name, p.boards]), [['Anime Expeditions', 1]]);
+  assert.equal((await W.renameProject(game.id, 'AE', prisma)).name, 'AE');
+  await W.removeProject(game.id, prisma);
+  assert.deepEqual(await W.projects(prisma), []);
+  assert.equal((await W.list(prisma)).find(x => x.id === a.id).projectId, null);
+  await assert.rejects(W.removeProject(game.id, prisma), { status: 404 });
 });
