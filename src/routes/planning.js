@@ -35,6 +35,17 @@
 //   GET    /pages/:id/asset-requests       the assets asked for from this page, and where they stand
 //   POST   /asset-requests                 ask for one { pageId, blockId, at, title, details, images, noImage, updateId, cardRef }
 //
+// The calendar (calendar.js): events belong to a teamspace and follow its members.
+//   GET    /calendar?from=&to=             what is on between two dates: events each time they happen, and database dates
+//   POST   /calendar/events                a new one { spaceId, title, kind, allDay, start, end, tz, repeat, links, people, remind, channelId, notes }
+//   GET    /calendar/events/:id            one, with when it next happens
+//   PATCH  /calendar/events/:id            a change; { skipOn: date } skips one day of a repeating one, { unskipOn } brings it back
+//   DELETE /calendar/events/:id            take it off (POST .../restore puts it back)
+//   GET    /calendar/lookup?ids=a,b        several, for the chips that mention them in pages
+//   GET    /pages/:id/events               the events that point at a page
+//   GET    /calendar/feed                  your private address for Google Calendar, Outlook or Apple Calendar
+//   POST   /calendar/feed/reset            a new one; the old one stops working
+//
 // Every change is announced on /api/events as plan.changed { spaceId, pageId, kind }.
 
 const express = require('express');
@@ -42,6 +53,7 @@ const auth = require('../middleware/auth');
 const { requirePageAccess } = require('../middleware/page-access');
 const P = require('../planning');
 const R = require('../asset-requests');
+const C = require('../calendar');
 
 const who = req => req.user?.name || req.user?.email || null;
 
@@ -169,8 +181,41 @@ function planningRouter({ guard = [auth, requirePageAccess('planning', { roles: 
     res.status(201).json(out);
   }));
 
+  // ── the calendar ──
+  const calendarChanged = (req, spaceId) => announce(req, spaceId, null, 'calendar');
+  router.get('/calendar', wrap(async (req, res) => res.json(await C.range(req.user, { from: String(req.query.from || ''), to: String(req.query.to || '') }, db()))));
+  router.get('/calendar/lookup', wrap(async (req, res) => res.json(await C.lookup(req.user, String(req.query.ids || '').split(',').filter(Boolean), db()))));
+  router.get('/calendar/feed', wrap(async (req, res) => res.json({ token: await C.feedToken(req.user, {}, db()) })));
+  router.post('/calendar/feed/reset', wrap(async (req, res) => res.json({ token: await C.feedToken(req.user, { reset: true }, db()) })));
+  router.post('/calendar/events', wrap(async (req, res) => {
+    const ev = await C.createEvent(req.user, req.body || {}, db());
+    calendarChanged(req, ev.spaceId);
+    res.status(201).json(ev);
+  }));
+  router.get('/calendar/events/:id', wrap(async (req, res) => res.json(await C.getEvent(req.user, req.params.id, db()))));
+  router.patch('/calendar/events/:id', wrap(async (req, res) => {
+    const ev = await C.updateEvent(req.user, req.params.id, req.body || {}, db());
+    calendarChanged(req, ev.spaceId);
+    if (ev.movedFrom) calendarChanged(req, ev.movedFrom);
+    res.json(ev);
+  }));
+  router.delete('/calendar/events/:id', wrap(async (req, res) => {
+    const out = await C.deleteEvent(req.user, req.params.id, db());
+    calendarChanged(req, out.spaceId);
+    res.json({ ok: true });
+  }));
+  router.post('/calendar/events/:id/restore', wrap(async (req, res) => {
+    const ev = await C.restoreEvent(req.user, req.params.id, db());
+    calendarChanged(req, ev.spaceId);
+    res.json(ev);
+  }));
+  router.get('/pages/:id/events', wrap(async (req, res) => res.json(await C.ofPage(req.user, req.params.id, db()))));
+
   router.get('/people', wrap(async (req, res) => res.json(await P.people(db()))));
-  router.get('/search', wrap(async (req, res) => res.json(await P.search(req.user, req.query.q, db()))));
+  router.get('/search', wrap(async (req, res) => {
+    const [found, events] = await Promise.all([P.search(req.user, req.query.q, db()), C.search(req.user, req.query.q, db())]);
+    res.json({ ...found, events });
+  }));
   router.get('/cards', wrap(async (req, res) => {
     const refs = typeof req.query.refs === 'string' && req.query.refs ? req.query.refs.split(',') : [];
     res.json(await P.cards(req.user, refs, db()));
@@ -179,4 +224,25 @@ function planningRouter({ guard = [auth, requirePageAccess('planning', { roles: 
   return router;
 }
 
-module.exports = { planningRouter };
+/**
+ * The calendar feed: /api/calendar-feed/<token>.ics, for other calendar apps to subscribe to. They
+ * can't sign in, so the token in the address is the key; it is turned away once its person can't
+ * open Planning, and replacing it ends the old one.
+ */
+function calendarFeedRouter({ prisma } = {}) {
+  const router = express.Router();
+  router.get('/:token', async (req, res) => {
+    try {
+      const user = await C.feedUser(String(req.params.token).replace(/\.ics$/i, ''), prisma);
+      if (!user) return res.status(404).type('text/plain').send('This calendar address no longer works. Get a new one from the Calendar in DevTrack.');
+      res.set({ 'Content-Type': 'text/calendar; charset=utf-8', 'Cache-Control': 'private, max-age=300', 'Content-Disposition': 'inline; filename="devtrack.ics"' });
+      res.send(await C.feed(user, prisma));
+    } catch (err) {
+      console.error('[Calendar feed]', err);
+      res.status(500).type('text/plain').send('The calendar could not be made just now.');
+    }
+  });
+  return router;
+}
+
+module.exports = { planningRouter, calendarFeedRouter };

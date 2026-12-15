@@ -100,6 +100,8 @@ app.use('/api/devs', require('./routes/devs').pageRouter());
 app.use('/api/board', require('./routes/board').pageRouter());
 app.use('/api/whiteboards', require('./routes/whiteboards').whiteboardRouter());
 app.use('/api/plan', require('./routes/planning').planningRouter());
+// Other calendar apps fetch this without signing in: the private token in the address is the key.
+app.use('/api/calendar-feed', require('./routes/planning').calendarFeedRouter());
 app.use('/api/feature-requests', require('./routes/feature-requests').featureRequestRouter());
 app.use('/api/storage', require('./routes/storage').storageRouter());
 app.use('/api/studio-worker', require('./routes/models').workerRouter());
@@ -144,3 +146,6 @@ require('./board/triage').start();
 
 // Files in the database are moved to the bucket; once a day, what the storage rules say can go is cleared.
 require('./storage').start();
+
+// The Planning calendar's reminders: checked every minute, sent through the bot.
+require('./calendar').start();
