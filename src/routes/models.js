@@ -19,6 +19,10 @@ const wrap = fn => (req, res) => fn(req, res).catch(err => {
 let worker = null;
 const workerSeen = () => worker && { ...worker, minutesAgo: Math.floor((Date.now() - worker.at) / 60000) };
 
+// Biggest .blend or .fbx taken in. A file waits in the database until blobs.js moves it to the
+// bucket a few minutes later, so this stays well under the database's room.
+const BLEND_LIMIT = '200mb';
+
 const header = (req, name) => { try { return decodeURIComponent(req.headers[name] || ''); } catch { return req.headers[name] || ''; } };
 
 function botRouter() {
@@ -27,7 +31,7 @@ function botRouter() {
     if (!req.headers['x-bot-secret'] || req.headers['x-bot-secret'] !== process.env.BOT_SECRET) return res.status(401).json({ error: 'Unauthorized bot request' });
     next();
   });
-  router.post('/', express.raw({ type: () => true, limit: '40mb' }), wrap(async (req, res) => {
+  router.post('/', express.raw({ type: () => true, limit: BLEND_LIMIT }), wrap(async (req, res) => {
     const made = await store.create({
       name: header(req, 'x-file-name'), blend: req.body, uploadedBy: header(req, 'x-uploaded-by'), sourceUrl: header(req, 'x-source-url'),
     });
@@ -92,12 +96,12 @@ function pageRouter() {
   router.post('/:id/split',wrap(async (req, res) => res.status(202).json(await store.split(req.params.id, String(req.body?.part || '')))));
   router.post('/:id/join', wrap(async (req, res) => res.status(202).json(await store.joinBack(req.params.id, String(req.body?.part || '')))));
   // Weapons and other accessories: upload one from the page (.blend or .fbx), attach it, position it.
-  router.post('/upload', express.raw({ type: () => true, limit: '40mb' }), wrap(async (req, res) => {
+  router.post('/upload', express.raw({ type: () => true, limit: BLEND_LIMIT }), wrap(async (req, res) => {
     res.status(201).json(await store.create({ name: header(req, 'x-file-name'), blend: req.body, uploadedBy: req.user?.name || req.user?.email, kind: 'accessory' }));
   }));
   // Bending parts: the rigged unit as a .blend to touch up in Blender, and that file uploaded back.
   router.post('/:id/rigged-blend', wrap(async (req, res) => sendFile(res, await store.rigBlend(req.params.id))));
-  router.post('/:id/edited', express.raw({ type: () => true, limit: '60mb' }), wrap(async (req, res) => {
+  router.post('/:id/edited', express.raw({ type: () => true, limit: BLEND_LIMIT }), wrap(async (req, res) => {
     res.status(202).json(await store.uploadEdited(req.params.id, req.body, req.user?.name || req.user?.email));
   }));
   router.delete('/:id/edited', wrap(async (req, res) => { await store.removeEdited(req.params.id); res.json({ ok: true }); }));
