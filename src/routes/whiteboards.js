@@ -2,10 +2,14 @@
 // box ticked on their account (Admin > Pages they can open).
 //
 //   GET    /                  the boards, without their scenes
-//   POST   /                  a new board { name }
+//   POST   /                  a new board { name, projectId? }
 //   GET    /:id               one board and its scene
 //   PUT    /:id/scene         save { elements, app, baseVersion }: merged element by element
-//   PATCH  /:id               rename { name }
+//   PATCH  /:id               rename or move { name?, projectId? } (projectId null: no project)
+//   GET    /projects          the projects boards are grouped in, with how many boards each has
+//   POST   /projects          a new one { name }
+//   PATCH  /projects/:id      rename it { name }
+//   DELETE /projects/:id      delete it; its boards stay, in no project
 //   DELETE /:id               archive it
 //   GET    /deleted           the deleted boards
 //   POST   /:id/restore       bring one back
@@ -46,9 +50,25 @@ function whiteboardRouter({ guard = [auth, requirePageAccess('whiteboard', { rol
 
   router.get('/', wrap(async (req, res) => res.json(await W.list(db()))));
   router.post('/', wrap(async (req, res) => {
-    const board = await W.create(req.body?.name, who(req), db());
+    const board = await W.create(req.body?.name, who(req), db(), req.body?.projectId);
     announce(board.id, 'created', req, board.version);
     res.status(201).json(board);
+  }));
+  router.get('/projects', wrap(async (req, res) => res.json(await W.projects(db()))));
+  router.post('/projects', wrap(async (req, res) => {
+    const p = await W.createProject(req.body?.name, who(req), db());
+    announce(p.id, 'projects', req);
+    res.status(201).json(p);
+  }));
+  router.patch('/projects/:pid', wrap(async (req, res) => {
+    const p = await W.renameProject(req.params.pid, req.body?.name, db());
+    announce(p.id, 'projects', req);
+    res.json(p);
+  }));
+  router.delete('/projects/:pid', wrap(async (req, res) => {
+    await W.removeProject(req.params.pid, db());
+    announce(req.params.pid, 'projects', req);
+    res.json({ ok: true });
   }));
   router.get('/deleted', wrap(async (req, res) => res.json(await W.deleted(db()))));
   router.get('/:id', wrap(async (req, res) => res.json(await W.get(req.params.id, db()))));
@@ -58,7 +78,7 @@ function whiteboardRouter({ guard = [auth, requirePageAccess('whiteboard', { rol
     res.json(out);
   }));
   router.patch('/:id', wrap(async (req, res) => {
-    const board = await W.rename(req.params.id, req.body?.name, db());
+    const board = await W.rename(req.params.id, { name: req.body?.name, projectId: req.body?.projectId }, db());
     announce(board.id, 'name', req, board.version);
     res.json(board);
   }));

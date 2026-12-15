@@ -7,6 +7,8 @@
 //             (the newer copy of each wins) instead of the later save overwriting the earlier
 //   file      a picture put on a board, kept apart from the elements so each save stays small
 //   preview   a small picture of the whole board for the list, made in the browser
+//   project   a named group of boards on the list, so each game or team keeps its own. A board
+//             is in one project or none; deleting a project leaves its boards in none
 //
 // A deleted element stays in the scene marked isDeleted, the way Excalidraw keeps it, so the
 // deletion reaches everyone else's copy too. A deleted board is archived, not dropped, and can be
@@ -58,14 +60,21 @@ async function ensureSchema(prisma = getPrisma()) {
     "createdAt" TIMESTAMP NOT NULL DEFAULT now(),
     PRIMARY KEY ("boardId", "fileId")
   )`);
+  await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "WhiteboardProject" (
+    "id" TEXT PRIMARY KEY,
+    "name" TEXT NOT NULL,
+    "createdBy" TEXT,
+    "createdAt" TIMESTAMP NOT NULL DEFAULT now()
+  )`);
+  await prisma.$executeRawUnsafe(`ALTER TABLE "Whiteboard" ADD COLUMN IF NOT EXISTS "projectId" TEXT`);
   ready.add(prisma);
 }
 
 const json = v => (typeof v === 'string' ? JSON.parse(v) : v);
 
-const cleanName = name => {
+const cleanName = (name, what = 'board') => {
   const n = String(name ?? '').trim().replace(/\s+/g, ' ');
-  if (!n) throw new WhiteboardError(400, 'Give the board a name');
+  if (!n) throw new WhiteboardError(400, `Give the ${what} a name`);
   if (n.length > LIMITS.name) throw new WhiteboardError(400, `Keep the name under ${LIMITS.name} characters`);
   return n;
 };
@@ -112,7 +121,7 @@ function merge(stored, incoming) {
 
 const live = elements => elements.filter(e => !e.isDeleted).length;
 const view = r => ({
-  id: r.id, name: r.name, version: r.version, preview: r.preview || null,
+  id: r.id, name: r.name, projectId: r.projectId || null, version: r.version, preview: r.preview || null,
   shapes: r.shapes ?? null, createdBy: r.createdBy || null, updatedBy: r.updatedBy || null,
   createdAt: r.createdAt, updatedAt: r.updatedAt,
 });
@@ -126,16 +135,25 @@ async function row(id, prisma) {
 /** Every board, newest change first, without their scenes. */
 async function list(prisma = getPrisma()) {
   await ensureSchema(prisma);
-  const rows = await prisma.$queryRawUnsafe(`SELECT id, name, version, preview, "createdBy", "updatedBy", "createdAt", "updatedAt",
+  const rows = await prisma.$queryRawUnsafe(`SELECT id, name, "projectId", version, preview, "createdBy", "updatedBy", "createdAt", "updatedAt",
     (SELECT count(*)::int FROM jsonb_array_elements(elements) e WHERE NOT COALESCE((e->>'isDeleted')::boolean, false)) AS shapes
     FROM "Whiteboard" WHERE NOT archived ORDER BY "updatedAt" DESC, name`);
   return rows.map(view);
 }
 
-async function create(name, by, prisma = getPrisma()) {
+/** A project id the board can go in: null for none, or one that exists. */
+async function projectFor(projectId, prisma) {
+  if (projectId == null || projectId === '') return null;
+  const [p] = await prisma.$queryRawUnsafe(`SELECT id FROM "WhiteboardProject" WHERE id = $1`, String(projectId));
+  if (!p) throw new WhiteboardError(400, 'That project is not there any more');
+  return p.id;
+}
+
+async function create(name, by, prisma = getPrisma(), projectId = null) {
   await ensureSchema(prisma);
   const id = newId();
-  await prisma.$executeRawUnsafe(`INSERT INTO "Whiteboard" (id, name, "createdBy", "updatedBy") VALUES ($1, $2, $3, $3)`, id, cleanName(name), by || null);
+  const project = await projectFor(projectId, prisma);
+  await prisma.$executeRawUnsafe(`INSERT INTO "Whiteboard" (id, name, "projectId", "createdBy", "updatedBy") VALUES ($1, $2, $3, $4, $4)`, id, cleanName(name), project, by || null);
   return view({ ...(await row(id, prisma)), shapes: 0 });
 }
 
@@ -231,7 +249,7 @@ async function restoreVersion(id, versionId, by, prisma = getPrisma()) {
 /** The deleted boards, latest first: deleting one stamps who and when as its last change. */
 async function deleted(prisma = getPrisma()) {
   await ensureSchema(prisma);
-  return (await prisma.$queryRawUnsafe(`SELECT id, name, version, preview, "createdBy", "updatedBy", "createdAt", "updatedAt"
+  return (await prisma.$queryRawUnsafe(`SELECT id, name, "projectId", version, preview, "createdBy", "updatedBy", "createdAt", "updatedAt"
     FROM "Whiteboard" WHERE archived ORDER BY "updatedAt" DESC LIMIT 200`)).map(view);
 }
 
@@ -243,11 +261,53 @@ async function restore(id, by, prisma = getPrisma()) {
   return view({ ...r, shapes: live(r.elements) });
 }
 
-async function rename(id, name, prisma = getPrisma()) {
+/** Rename a board and/or move it to another project: { name?, projectId? } (projectId null for none). */
+async function rename(id, change, prisma = getPrisma()) {
   await ensureSchema(prisma);
+  const body = typeof change === 'object' && change !== null ? change : { name: change };
   const r = await row(id, prisma);
-  await prisma.$executeRawUnsafe(`UPDATE "Whiteboard" SET name = $1 WHERE id = $2`, cleanName(name), r.id);
+  if (body.name === undefined && body.projectId === undefined) throw new WhiteboardError(400, 'Nothing to change');
+  if (body.name !== undefined) await prisma.$executeRawUnsafe(`UPDATE "Whiteboard" SET name = $1 WHERE id = $2`, cleanName(body.name), r.id);
+  if (body.projectId !== undefined) await prisma.$executeRawUnsafe(`UPDATE "Whiteboard" SET "projectId" = $1 WHERE id = $2`, await projectFor(body.projectId, prisma), r.id);
   return view({ ...(await row(r.id, prisma)), shapes: live(r.elements) });
+}
+
+// Projects: named groups of boards on the list.
+const projectView = p => ({ id: p.id, name: p.name, boards: p.boards ?? 0, createdBy: p.createdBy || null, createdAt: p.createdAt });
+
+async function projects(prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  return (await prisma.$queryRawUnsafe(`SELECT p.*, (SELECT count(*)::int FROM "Whiteboard" w WHERE w."projectId" = p.id AND NOT w.archived) AS boards
+    FROM "WhiteboardProject" p ORDER BY lower(p.name), p."createdAt"`)).map(projectView);
+}
+
+async function createProject(name, by, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const n = cleanName(name, 'project');
+  const [dupe] = await prisma.$queryRawUnsafe(`SELECT id FROM "WhiteboardProject" WHERE lower(name) = lower($1)`, n);
+  if (dupe) throw new WhiteboardError(409, 'There is already a project with that name');
+  const id = newId();
+  await prisma.$executeRawUnsafe(`INSERT INTO "WhiteboardProject" (id, name, "createdBy") VALUES ($1, $2, $3)`, id, n, by || null);
+  return projectView({ id, name: n, boards: 0, createdBy: by || null, createdAt: new Date() });
+}
+
+async function renameProject(id, name, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const n = cleanName(name, 'project');
+  const [dupe] = await prisma.$queryRawUnsafe(`SELECT id FROM "WhiteboardProject" WHERE lower(name) = lower($1) AND id <> $2`, n, String(id));
+  if (dupe) throw new WhiteboardError(409, 'There is already a project with that name');
+  const done = await prisma.$executeRawUnsafe(`UPDATE "WhiteboardProject" SET name = $1 WHERE id = $2`, n, String(id));
+  if (done !== 1) throw new WhiteboardError(404, 'No such project');
+  return (await projects(prisma)).find(p => p.id === String(id));
+}
+
+/** Deletes the project only: its boards stay, in no project. */
+async function removeProject(id, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const done = await prisma.$executeRawUnsafe(`DELETE FROM "WhiteboardProject" WHERE id = $1`, String(id));
+  if (done !== 1) throw new WhiteboardError(404, 'No such project');
+  await prisma.$executeRawUnsafe(`UPDATE "Whiteboard" SET "projectId" = NULL WHERE "projectId" = $1`, String(id));
+  return { ok: true };
 }
 
 async function remove(id, by, prisma = getPrisma()) {
@@ -299,4 +359,4 @@ async function setPreview(id, dataURL, prisma = getPrisma()) {
   return { ok: true };
 }
 
-module.exports = { LIMITS, WhiteboardError, ensureSchema, merge, list, create, get, save, rename, remove, deleted, restore, versions, version, restoreVersion, addFiles, files, setPreview };
+module.exports = { LIMITS, WhiteboardError, ensureSchema, merge, list, create, get, save, rename, remove, projects, createProject, renameProject, removeProject, deleted, restore, versions, version, restoreVersion, addFiles, files, setPreview };
