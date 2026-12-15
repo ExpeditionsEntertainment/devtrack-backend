@@ -204,4 +204,9 @@ function boardPing(payload) {
   return deliver('/board-ping', payload, { timeout: 20000 });
 }
 
-module.exports = { boardDigest, boardPing, postRbxm, startOutbox, drainOutbox, notify, alert, patchFixNotice, notifyTesters, notifyReportPauseState, qaCheck, qaCheckUpdate };
+// The Planning calendar: a reminder before an event, DM'd to its people and posted in its channel.
+function calendarReminder(payload) {
+  return deliver('/calendar-reminder', payload, { timeout: 20000 });
+}
+
+module.exports = { calendarReminder, boardDigest, boardPing, postRbxm, startOutbox, drainOutbox, notify, alert, patchFixNotice, notifyTesters, notifyReportPauseState, qaCheck, qaCheckUpdate };
