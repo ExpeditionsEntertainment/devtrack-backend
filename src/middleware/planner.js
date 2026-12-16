@@ -5,7 +5,7 @@
 
 const OPEN = ['/api/plan', '/api/whiteboards', '/api/auth', '/api/events', '/api/feature-requests'];
 // What a planner's live updates carry: the rest is about reports, tasks and the Assets board.
-const EVENTS = new Set(['connected', 'ping', 'plan.changed', 'whiteboard.changed', 'asset-request.changed']);
+const EVENTS = new Set(['connected', 'ping', 'plan.changed', 'whiteboard.changed', 'whiteboard.pointer', 'asset-request.changed']);
 
 const isPlanner = user => user?.role === 'planner';
 const pathOf = req => String(req.originalUrl || req.url || '').split('?')[0];

@@ -220,3 +220,30 @@ test('projects group boards; deleting one leaves its boards in none', async () =
   assert.equal((await W.list(prisma)).find(x => x.id === a.id).projectId, null);
   await assert.rejects(W.removeProject(game.id, prisma), { status: 404 });
 });
+
+test('cursors: passed on with the name, never stored', async t => {
+  const prisma = await createDb();
+  const events = require('../src/events');
+  const heard = [];
+  const real = events.broadcast;
+  events.broadcast = (event, payload) => heard.push([event, payload]);
+  t.after(() => { events.broadcast = real; });
+
+  const app = express();
+  app.use('/api/whiteboards', whiteboardRouter({ prisma }));
+  const server = await new Promise(resolve => { const s = app.listen(0, () => resolve(s)); });
+  t.after(() => server.close());
+  const token = jwt.sign({ id: 'u-admin', name: 'Ada Admin', role: 'admin' }, process.env.JWT_SECRET);
+  const point = (body, auth = true) => fetch(`http://localhost:${server.address().port}/api/whiteboards/b1/pointer`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body),
+  }).then(r => r.status);
+
+  assert.equal(await point({ x: 1, y: 2 }, false), 401);
+  assert.equal(await point({ x: 'left', y: 2 }), 400);
+  assert.equal(await point({ x: 10.123, y: -4, down: true }), 204);
+  assert.equal(await point({ gone: true }), 204);
+  assert.deepEqual(heard, [
+    ['whiteboard.pointer', { id: 'b1', userId: 'u-admin', name: 'Ada Admin', x: 10.1, y: -4, down: true }],
+    ['whiteboard.pointer', { id: 'b1', userId: 'u-admin', name: 'Ada Admin', gone: true }],
+  ]);
+});
