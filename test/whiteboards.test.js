@@ -247,3 +247,80 @@ test('cursors: passed on with the name, never stored', async t => {
     ['whiteboard.pointer', { id: 'b1', userId: 'u-admin', name: 'Ada Admin', gone: true }],
   ]);
 });
+
+// ── pictures in the bucket ──
+const bucket = require('../src/bucket');
+const { memoryBucket } = require('./helpers/memory-bucket');
+const PNG_BYTES = Buffer.from(PNG.split(',')[1], 'base64');
+
+test('with a bucket, pictures go there as image files and the row only says where', async t => {
+  const mem = memoryBucket();
+  bucket.useStore(mem);
+  t.after(() => bucket.useStore(null));
+  const prisma = await createDb();
+  const board = await W.create('Refs', 'Olive', prisma);
+
+  assert.deepEqual((await W.addFiles(board.id, [{ id: 'f1', mimeType: 'image/png', dataURL: PNG, created: 5 }], 'Olive', prisma)).saved, ['f1']);
+  const [row] = await prisma.$queryRawUnsafe(`SELECT * FROM "WhiteboardFile"`);
+  assert.equal(row.dataURL, null);
+  assert.equal(row.size, PNG_BYTES.length);
+  assert.ok(row.key.startsWith(`whiteboards/${board.id}/`));
+  assert.deepEqual(mem.files.get(row.key).data, PNG_BYTES);
+  assert.equal(mem.files.get(row.key).type, 'image/png');
+
+  // The same picture again: the first copy stays, and nothing new lands in the bucket.
+  await W.addFiles(board.id, [{ id: 'f1', mimeType: 'image/png', dataURL: 'data:image/png;base64,AAAA' }], 'Dana', prisma);
+  assert.equal(mem.files.size, 1);
+
+  assert.deepEqual(await W.file(board.id, 'f1', prisma), { mimeType: 'image/png', data: PNG_BYTES });
+  assert.deepEqual(await W.files(board.id, ['f1'], prisma), [{ id: 'f1', mimeType: 'image/png', dataURL: PNG, created: 5 }]);
+  await assert.rejects(W.file(board.id, 'nope', prisma), { status: 404 });
+
+  // Lost from the bucket: a clear answer for one, left out of a batch.
+  mem.files.clear();
+  await assert.rejects(W.file(board.id, 'f1', prisma), { status: 410 });
+  assert.deepEqual(await W.files(board.id, ['f1'], prisma), []);
+});
+
+test('pictures kept in the database still show, and move to the bucket', async t => {
+  const prisma = await createDb();
+  const board = await W.create('Old', 'Olive', prisma);
+  // Saved before there was a bucket: in the row.
+  await W.addFiles(board.id, [{ id: 'old1', mimeType: 'image/png', dataURL: PNG }, { id: 'old2', mimeType: 'image/png', dataURL: PNG }], 'Olive', prisma);
+  assert.deepEqual(await W.file(board.id, 'old1', prisma), { mimeType: 'image/png', data: PNG_BYTES });
+  assert.deepEqual(await W.moveFiles(prisma), { moved: 0, bytes: 0, left: 0 }, 'nothing to move to without a bucket');
+
+  const mem = memoryBucket();
+  bucket.useStore(mem);
+  t.after(() => bucket.useStore(null));
+  assert.deepEqual(await W.moveFiles(prisma, { limit: 1 }), { moved: 1, bytes: PNG_BYTES.length, left: 1 });
+  assert.deepEqual(await W.moveFiles(prisma, { limit: 5 }), { moved: 1, bytes: PNG_BYTES.length, left: 0 });
+  assert.deepEqual(await W.moveFiles(prisma), { moved: 0, bytes: 0, left: 0 });
+  const rows = await prisma.$queryRawUnsafe(`SELECT "dataURL", key FROM "WhiteboardFile"`);
+  assert.ok(rows.every(r => r.dataURL === null && r.key));
+  assert.equal(mem.files.size, 2);
+  for (const id of ['old1', 'old2']) assert.deepEqual(await W.file(board.id, id, prisma), { mimeType: 'image/png', data: PNG_BYTES });
+});
+
+test('one picture at its own address, kept by the browser', async t => {
+  const mem = memoryBucket();
+  bucket.useStore(mem);
+  t.after(() => bucket.useStore(null));
+  const prisma = await createDb();
+  const app = express();
+  app.use('/api/whiteboards', whiteboardRouter({ prisma }));
+  const server = await new Promise(resolve => { const s = app.listen(0, () => resolve(s)); });
+  t.after(() => server.close());
+  const token = jwt.sign({ id: 'u-admin', name: 'Ada Admin', role: 'admin' }, process.env.JWT_SECRET);
+  const board = await W.create('Refs', 'Ada', prisma);
+  await W.addFiles(board.id, [{ id: 'f1', mimeType: 'image/png', dataURL: PNG }], 'Ada', prisma);
+  const get = (path, auth = true) => fetch(`http://localhost:${server.address().port}/api/whiteboards/${board.id}/files/${path}`, { headers: auth ? { Authorization: `Bearer ${token}` } : {} });
+
+  assert.equal((await get('f1', false)).status, 401);
+  const res = await get('f1');
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'image/png');
+  assert.equal(res.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+  assert.deepEqual(Buffer.from(await res.arrayBuffer()), PNG_BYTES);
+  assert.equal((await get('nope')).status, 404);
+});

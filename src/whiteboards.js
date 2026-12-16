@@ -5,7 +5,11 @@
 //   element   one shape, line, text or picture on a board. Excalidraw raises an element's
 //             version with every change, so two people's saves are merged element by element
 //             (the newer copy of each wins) instead of the later save overwriting the earlier
-//   file      a picture put on a board, kept apart from the elements so each save stays small
+//   file      a picture put on a board, kept apart from the elements so each save stays small.
+//             Kept in the bucket (bucket.js) as an image file; the row says where ("key"). Older
+//             ones were kept in the row as a data URL, and are moved out by moveFiles(). Each has
+//             its own address (GET /:id/files/:fileId) that browsers keep, since a stored
+//             picture never changes
 //   preview   a small picture of the whole board for the list, made in the browser
 //   project   a named group of boards on the list, so each game or team keeps its own. A board
 //             is in one project or none; deleting a project leaves its boards in none
@@ -17,6 +21,7 @@
 const crypto = require('node:crypto');
 const { getPrisma, newId } = require('./assets/db');
 const H = require('./history');
+const bucket = require('./bucket');
 
 const LIMITS = {
   name: 80,
@@ -60,6 +65,10 @@ async function ensureSchema(prisma = getPrisma()) {
     "createdAt" TIMESTAMP NOT NULL DEFAULT now(),
     PRIMARY KEY ("boardId", "fileId")
   )`);
+  // Pictures in the bucket: where, and how big. Their dataURL is left empty.
+  await prisma.$executeRawUnsafe(`ALTER TABLE "WhiteboardFile" ADD COLUMN IF NOT EXISTS "key" TEXT`);
+  await prisma.$executeRawUnsafe(`ALTER TABLE "WhiteboardFile" ADD COLUMN IF NOT EXISTS "size" INTEGER`);
+  await prisma.$executeRawUnsafe(`ALTER TABLE "WhiteboardFile" ALTER COLUMN "dataURL" DROP NOT NULL`);
   await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "WhiteboardProject" (
     "id" TEXT PRIMARY KEY,
     "name" TEXT NOT NULL,
@@ -317,29 +326,69 @@ async function remove(id, by, prisma = getPrisma()) {
   return { ok: true };
 }
 
-/** Pictures for a board, as Excalidraw hands them over ({ id, mimeType, dataURL, created }). Ones already stored are kept as they are. */
+// A picture's place in the bucket. The file id is Excalidraw's, so it is hashed into something
+// safe for a key; the random end keeps two people's uploads of the same picture apart.
+const keyFor = (boardId, fileId) =>
+  `whiteboards/${boardId}/${crypto.createHash('sha256').update(fileId).digest('hex').slice(0, 32)}-${crypto.randomBytes(4).toString('hex')}`;
+const bytesOf = dataURL => Buffer.from(dataURL.slice(dataURL.indexOf(',') + 1), 'base64');
+
+/**
+ * Pictures for a board, as Excalidraw hands them over ({ id, mimeType, dataURL, created }).
+ * They go to the bucket as image files when there is one, else into the row. Ones already
+ * stored are kept as they are.
+ */
 async function addFiles(id, files, by, prisma = getPrisma()) {
   await ensureSchema(prisma);
   const r = await row(id, prisma);
   if (!Array.isArray(files)) throw new WhiteboardError(400, 'files must be a list');
   const [{ n }] = await prisma.$queryRawUnsafe(`SELECT count(*)::int AS n FROM "WhiteboardFile" WHERE "boardId" = $1`, r.id);
   if (n + files.length > LIMITS.files) throw new WhiteboardError(413, `A board can hold ${LIMITS.files} pictures`);
-  const saved = [];
   for (const f of files) {
     if (!f || typeof f.id !== 'string' || !f.id || f.id.length > 100) throw new WhiteboardError(400, 'Every picture needs an id');
     if (!FILE_TYPES.includes(f.mimeType)) throw new WhiteboardError(415, 'Pictures can be PNG, JPEG, WebP or GIF');
     const url = String(f.dataURL || '');
     if (!url.startsWith(`data:${f.mimeType};base64,`)) throw new WhiteboardError(400, 'That picture did not come through');
     if (url.length > LIMITS.fileBytes * 1.4) throw new WhiteboardError(413, 'Pictures can be up to 4 MB');
-    await prisma.$executeRawUnsafe(`INSERT INTO "WhiteboardFile" ("boardId", "fileId", "mimeType", "dataURL", created, "createdBy")
-      VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT ("boardId", "fileId") DO NOTHING`,
-    r.id, f.id, f.mimeType, url, Number.isFinite(f.created) ? Math.round(f.created) : null, by || null);
+  }
+  const saved = [];
+  for (const f of files) {
+    const created = Number.isFinite(f.created) ? Math.round(f.created) : null;
+    const [had] = await prisma.$queryRawUnsafe(`SELECT 1 FROM "WhiteboardFile" WHERE "boardId" = $1 AND "fileId" = $2`, r.id, f.id);
+    if (had) { saved.push(f.id); continue; }
+    if (bucket.isConfigured()) {
+      const data = bytesOf(f.dataURL);
+      const key = keyFor(r.id, f.id);
+      await bucket.put(key, data, f.mimeType);
+      const done = await prisma.$executeRawUnsafe(`INSERT INTO "WhiteboardFile" ("boardId", "fileId", "mimeType", "key", "size", created, "createdBy")
+        VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT ("boardId", "fileId") DO NOTHING`, r.id, f.id, f.mimeType, key, data.length, created, by || null);
+      if (!done) await bucket.remove(key).catch(() => {}); // someone else's copy got there first
+    } else {
+      await prisma.$executeRawUnsafe(`INSERT INTO "WhiteboardFile" ("boardId", "fileId", "mimeType", "dataURL", created, "createdBy")
+        VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT ("boardId", "fileId") DO NOTHING`, r.id, f.id, f.mimeType, String(f.dataURL), created, by || null);
+    }
     saved.push(f.id);
   }
   return { saved };
 }
 
-/** A board's pictures: the ones named, or all of them. */
+// A stored picture's bytes, from the bucket or the row. null when the bucket has lost it.
+async function bytesFor(f) {
+  if (f.dataURL) return bytesOf(f.dataURL);
+  return f.key ? bucket.get(f.key) : null;
+}
+
+/** One picture as an image file: { mimeType, data }. Its own address, kept by browsers (routes). */
+async function file(id, fileId, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const r = await row(id, prisma);
+  const [f] = await prisma.$queryRawUnsafe(`SELECT * FROM "WhiteboardFile" WHERE "boardId" = $1 AND "fileId" = $2`, r.id, String(fileId));
+  if (!f) throw new WhiteboardError(404, 'This board has no such picture');
+  const data = await bytesFor(f);
+  if (!data) throw new WhiteboardError(410, 'That picture is missing from storage');
+  return { mimeType: f.mimeType, data };
+}
+
+/** A board's pictures as data URLs: the ones named, or all of them (version history uses this). */
 async function files(id, ids, prisma = getPrisma()) {
   await ensureSchema(prisma);
   const r = await row(id, prisma);
@@ -347,7 +396,59 @@ async function files(id, ids, prisma = getPrisma()) {
   const rows = want
     ? await prisma.$queryRawUnsafe(`SELECT * FROM "WhiteboardFile" WHERE "boardId" = $1 AND "fileId" = ANY($2::text[])`, r.id, want)
     : await prisma.$queryRawUnsafe(`SELECT * FROM "WhiteboardFile" WHERE "boardId" = $1`, r.id);
-  return rows.map(f => ({ id: f.fileId, mimeType: f.mimeType, dataURL: f.dataURL, created: f.created == null ? null : Number(f.created) }));
+  const out = [];
+  for (const f of rows) {
+    const data = f.dataURL ? null : await bytesFor(f).catch(() => null);
+    if (!f.dataURL && !data) continue;
+    out.push({ id: f.fileId, mimeType: f.mimeType, dataURL: f.dataURL || `data:${f.mimeType};base64,${data.toString('base64')}`, created: f.created == null ? null : Number(f.created) });
+  }
+  return out;
+}
+
+/**
+ * Moves pictures still kept in the database to the bucket, `limit` at a time.
+ * Returns how many moved, their size, and how many are left.
+ */
+async function moveFiles(prisma = getPrisma(), { limit = 20 } = {}) {
+  if (!bucket.isConfigured()) return { moved: 0, bytes: 0, left: 0 };
+  await ensureSchema(prisma);
+  let moved = 0, bytes = 0;
+  const rows = await prisma.$queryRawUnsafe(`SELECT "boardId", "fileId", "mimeType" FROM "WhiteboardFile" WHERE "dataURL" IS NOT NULL LIMIT ${Math.max(1, limit)}`);
+  for (const f of rows) {
+    const [one] = await prisma.$queryRawUnsafe(`SELECT "dataURL" FROM "WhiteboardFile" WHERE "boardId" = $1 AND "fileId" = $2`, f.boardId, f.fileId);
+    if (!one?.dataURL) continue;
+    const data = bytesOf(one.dataURL);
+    const key = keyFor(f.boardId, f.fileId);
+    await bucket.put(key, data, f.mimeType);
+    const done = await prisma.$executeRawUnsafe(`UPDATE "WhiteboardFile" SET "dataURL" = NULL, "key" = $3, "size" = $4
+      WHERE "boardId" = $1 AND "fileId" = $2 AND "dataURL" IS NOT NULL`, f.boardId, f.fileId, key, data.length);
+    if (done) { moved++; bytes += data.length; } else await bucket.remove(key).catch(() => {});
+  }
+  const [{ left }] = await prisma.$queryRawUnsafe(`SELECT count(*)::int AS left FROM "WhiteboardFile" WHERE "dataURL" IS NOT NULL`);
+  return { moved, bytes, left };
+}
+
+// Moves everything waiting soon after start, a batch at a time, then looks again every hour
+// (new pictures go straight to the bucket, so after the first run there is rarely anything).
+let mover = null;
+function startMoving(prisma = getPrisma()) {
+  if (mover || !bucket.isConfigured()) return;
+  let busy = false;
+  const tick = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      for (;;) {
+        const r = await moveFiles(prisma, { limit: 20 });
+        if (r.moved) console.log(`[Whiteboards] Moved ${r.moved} picture(s) to the bucket (${(r.bytes / 1048576).toFixed(1)} MB); ${r.left} left in the database`);
+        if (!r.moved || !r.left) break;
+      }
+    } catch (err) { console.error('[Whiteboards] Moving pictures failed:', err.message); }
+    busy = false;
+  };
+  setTimeout(tick, 45 * 1000).unref?.();
+  mover = setInterval(tick, 60 * 60 * 1000);
+  mover.unref?.();
 }
 
 async function setPreview(id, dataURL, prisma = getPrisma()) {
@@ -359,4 +460,4 @@ async function setPreview(id, dataURL, prisma = getPrisma()) {
   return { ok: true };
 }
 
-module.exports = { LIMITS, WhiteboardError, ensureSchema, merge, list, create, get, save, rename, remove, projects, createProject, renameProject, removeProject, deleted, restore, versions, version, restoreVersion, addFiles, files, setPreview };
+module.exports = { LIMITS, WhiteboardError, ensureSchema, merge, list, create, get, save, rename, remove, projects, createProject, renameProject, removeProject, deleted, restore, versions, version, restoreVersion, addFiles, file, files, moveFiles, startMoving, setPreview };

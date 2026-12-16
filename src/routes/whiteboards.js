@@ -17,7 +17,9 @@
 //   GET    /:id/versions/:vid one, with its scene
 //   POST   /:id/versions/:vid/restore  go back to it (as it is now is kept first)
 //   POST   /:id/files         pictures { files: [{ id, mimeType, dataURL, created }] }
-//   GET    /:id/files?ids=    pictures by id (all of them without ids)
+//   GET    /:id/files?ids=    pictures by id as data URLs (all of them without ids)
+//   GET    /:id/files/:fileId one picture as an image file, which the browser keeps: a stored
+//                             picture never changes, so it is only fetched once per browser
 //   PUT    /:id/preview       the small picture for the list { dataURL }
 //   POST   /:id/pointer       where your mouse is { x, y, down } or { gone: true }: passed on
 //                             as whiteboard.pointer so the others see your cursor with your name
@@ -122,6 +124,13 @@ function whiteboardRouter({ guard = [auth, requirePageAccess('whiteboard', { rol
     } catch { /* nobody listening */ }
     res.status(204).end();
   });
+  router.get('/:id/files/:fileId', wrap(async (req, res) => {
+    const f = await W.file(req.params.id, req.params.fileId, db());
+    res.set('Content-Type', f.mimeType);
+    res.set('Cache-Control', 'private, max-age=31536000, immutable');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.send(f.data);
+  }));
   router.put('/:id/preview', wrap(async (req, res) => {
     await W.setPreview(req.params.id, req.body?.dataURL ?? null, db());
     announce(req.params.id, 'preview', req);

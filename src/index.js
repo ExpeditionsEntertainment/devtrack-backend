@@ -44,7 +44,10 @@ app.use(cors({
     const error = new Error('Not allowed by CORS');
     error.status = 403;
     return callback(error);
-  }
+  },
+  // Browsers may skip the "may I?" check before each request for 2 hours (Chrome's most).
+  // Whiteboard pictures each have their own address, so this saves one per picture per visit.
+  maxAge: 7200,
 }));
 // Roblox game content dumps can be larger than the default 100kb JSON limit.
 app.use('/api/roblox-dump/webhook', express.json({ limit: '10mb' }));

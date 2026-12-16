@@ -252,6 +252,7 @@ let timer = null;
 function start(prisma = getPrisma()) {
   if (timer) return;
   blobs.start(prisma);
+  require('./whiteboards').startMoving(prisma);
   const tick = async () => {
     try {
       const last = await B.getMeta('storageCleanup', prisma);
