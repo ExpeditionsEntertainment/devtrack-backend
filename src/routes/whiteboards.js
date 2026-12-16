@@ -19,6 +19,8 @@
 //   POST   /:id/files         pictures { files: [{ id, mimeType, dataURL, created }] }
 //   GET    /:id/files?ids=    pictures by id (all of them without ids)
 //   PUT    /:id/preview       the small picture for the list { dataURL }
+//   POST   /:id/pointer       where your mouse is { x, y, down } or { gone: true }: passed on
+//                             as whiteboard.pointer so the others see your cursor with your name
 //
 // Every change is announced on /api/events as whiteboard.changed, so anyone looking at
 // the board pulls it in.
@@ -104,6 +106,22 @@ function whiteboardRouter({ guard = [auth, requirePageAccess('whiteboard', { rol
     const ids = typeof req.query.ids === 'string' && req.query.ids ? req.query.ids.split(',') : null;
     res.json({ files: await W.files(req.params.id, ids, db()) });
   }));
+  // Cursors: nothing is stored, it only goes out on /api/events. The page sends a few a second.
+  router.post('/:id/pointer', (req, res) => {
+    const b = req.body || {};
+    const gone = b.gone === true;
+    const x = Number(b.x), y = Number(b.y);
+    if (!gone && !(Number.isFinite(x) && Number.isFinite(y) && Math.abs(x) < 1e7 && Math.abs(y) < 1e7)) {
+      return res.status(400).json({ error: 'x and y must be numbers' });
+    }
+    try {
+      require('../events').broadcast('whiteboard.pointer', {
+        id: String(req.params.id).slice(0, 100), userId: req.user?.id || null, name: req.user?.name || 'Someone',
+        ...(gone ? { gone: true } : { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10, down: b.down === true }),
+      });
+    } catch { /* nobody listening */ }
+    res.status(204).end();
+  });
   router.put('/:id/preview', wrap(async (req, res) => {
     await W.setPreview(req.params.id, req.body?.dataURL ?? null, db());
     announce(req.params.id, 'preview', req);
