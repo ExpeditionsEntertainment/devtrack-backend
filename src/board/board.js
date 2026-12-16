@@ -473,6 +473,37 @@ async function tasksOf(devId, prisma = getPrisma(), now = new Date()) {
   return out.slice(0, 25).map(pick);
 }
 
+// For "Add Subtask" in Discord: the tasks a new subtask could go under, best guesses first.
+//   1. in progress (or blocked) with the dev whose place on the Developers tab is the channel the
+//      message is in (channelIds: the channel, and the forum or category it sits in)
+//   2. open tasks on the card the channel or post is named after (names: the channel's, the post's)
+//   3. in progress with the person who wrote the message
+//   4. anything else in progress
+// Done tasks, and subtasks of subtasks (they can't hold any more), are left out; search finds the rest.
+async function parentsFor({ channelIds = [], names = [], discordUserId } = {}, prisma = getPrisma(), limit = 25) {
+  await ensureSchema(prisma);
+  const all = await labels(prisma);
+  const { list } = await roster(prisma);
+  const ids = new Set(channelIds.filter(Boolean).map(String));
+  const owners = list.filter(d => d.channelId && ids.has(String(d.channelId)));
+  const here = new Set(owners.map(d => d.id));
+  const author = discordUserId ? list.find(d => d.discordUserId === String(discordUserId)) : null;
+  const named = names.filter(Boolean).join(' ').toLowerCase();
+  const onNamedCard = t => !!t.card?.name && t.card.name.trim().length >= 3 && named.includes(t.card.name.trim().toLowerCase());
+  const active = t => ['in_progress', 'blocked'].includes(t.status);
+  const rank = t => {
+    if (active(t) && here.has(t.devId)) return [0, 'in this channel'];
+    if (onNamedCard(t)) return [active(t) ? 1 : 2, 'this card'];
+    if (active(t) && author && t.devId === author.id) return [3, 'the author\'s'];
+    if (active(t)) return [4, null];
+    return null;
+  };
+  return all.filter(t => t.status !== 'done' && !t.parent?.parentId)
+    .map(t => ({ t, r: rank(t) })).filter(x => x.r)
+    .sort((a, b) => a.r[0] - b.r[0] || RANK[a.t.status] - RANK[b.t.status] || a.t.label.localeCompare(b.t.label))
+    .slice(0, limit).map(({ t, r }) => ({ ...pick(t), devId: t.devId || null, why: r[1] }));
+}
+
 // ── changing things ──
 
 async function event(prisma, issueId, from, to, dev, by) {
@@ -756,7 +787,7 @@ async function working(prisma = getPrisma()) {
 module.exports = {
   ensureSchema, settings, setSettings, getMeta, setMeta, start, board, roster, findTask, findCard, idOf,
   itemsOf, setStatus, renameTask, addTask, removeTask, createCard, updateCard, archiveCard,
-  createUpdate, renameUpdate, removeUpdate, deliver, removeDelivery, deliveriesOf, history, search, tasksOf, working,
+  createUpdate, renameUpdate, removeUpdate, deliver, removeDelivery, deliveriesOf, history, search, tasksOf, parentsFor, working,
   addImage, useImage, image, removeImage, imageUrl, setNotes, addActivity, nextIdentifier, moveTask, orderSubtasks,
   BoardError, DEFAULTS, UNIT_TEMPLATE, STATUSES, byBoardOrder, orderOf,
 };

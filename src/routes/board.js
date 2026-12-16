@@ -204,6 +204,29 @@ function botRouter() {
     nudgeDots();
     res.json({ task: { identifier: t.identifier, label: `${t.cardName} › ${t.name}` }, was: before.devName });
   }));
+  // Add Subtask: the tasks it could go under, the channel's own in-progress ones first.
+  router.get('/parents', wrap(async (req, res) => {
+    const list = v => String(v || '').split(',').map(x => x.trim()).filter(Boolean);
+    res.json({ tasks: await B.parentsFor({ channelIds: list(req.query.channels), names: [req.query.names || ''], discordUserId: req.query.discordUserId }) });
+  }));
+  // A new subtask from a Discord message: its link goes on the subtask's activity. give: 'parent'
+  // puts it In progress with whoever has the parent in progress.
+  router.post('/subtask', wrap(async (req, res) => {
+    const by = req.body?.by || null;
+    const parent = await B.findTask(req.body?.parent);
+    const made = await B.addTask(parent.cardId, { name: req.body?.name, parentId: parent.id }, by);
+    if (req.body?.url) await B.addActivity(made.id, 'discord', { text: String(req.body?.quote || `Added from Discord${by ? ` by ${by}` : ''}`), url: req.body.url, by });
+    let dev = null;
+    if (req.body?.give === 'parent' && parent.devId && ['in_progress', 'blocked'].includes(parent.status)) {
+      const t = await B.setStatus(made.id, 'in_progress', parent.devId, by);
+      dev = t.devName || parent.devName || null;
+      nudgeDots();
+    }
+    res.status(201).json({
+      task: { identifier: made.identifier, label: `${parent.cardName} › ${parent.name} › ${made.name}` },
+      parent: { identifier: parent.identifier, label: `${parent.cardName} › ${parent.name}` }, dev,
+    });
+  }));
   // Send to Assets: the message's link goes on the task, and it's done.
   router.post('/deliver', wrap(async (req, res) => {
     let dev = null;

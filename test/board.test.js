@@ -568,3 +568,24 @@ test('pictures of the work sent from Discord: smaller copies kept with the link,
   await assert.rejects(DI.save('nope', { files: [] }, prisma), { status: 404 });
   await assert.rejects(B.addImage({ issueId: L.texture.id, kind: 'sent', data: PNG }, prisma), { status: 400 });
 });
+
+test('Add Subtask from Discord: the channel\'s own in-progress tasks first, then the card it is named after, then the rest', async () => {
+  const { prisma, L } = await setup();
+  // Ruku's place is 222…: their Texture comes first, then anything else in progress.
+  let list = await B.parentsFor({ channelIds: ['222222222222222222'] }, prisma);
+  assert.deepEqual(list.map(t => [t.label, t.why]), [['Rukia › Texture', 'in this channel'], ['Rukia › VFX', null]]);
+  // A forum post named after the card: its open tasks, in progress first; Done ones are left out.
+  list = await B.parentsFor({ channelIds: ['999'], names: ['rukia wip'] }, prisma);
+  assert.equal(list[0].why, 'this card');
+  assert.ok(['Rukia › Texture', 'Rukia › VFX'].includes(list[0].label));
+  assert.ok(list.some(t => t.label === 'Rukia › Aura'), 'untasked ones on the card too');
+  assert.ok(!list.some(t => t.label === 'Rukia › Mesh'), 'not done ones');
+  // A subtask of a subtask can't hold one, so it isn't offered.
+  const deeper = await B.addTask(L.rukia.id, { name: 'Deeper', parentId: L.shiny.id }, 'Alex', prisma);
+  list = await B.parentsFor({ names: ['rukia'] }, prisma);
+  assert.ok(list.some(t => t.label === 'Rukia › Texture › Shiny'));
+  assert.ok(!list.some(t => t.id === deeper.id));
+  // The person who wrote the message, when the channel isn't anyone's.
+  list = await B.parentsFor({ channelIds: ['999'], discordUserId: '111111111111111111' }, prisma);
+  assert.equal(list[0].why, 'the author\'s');
+});
