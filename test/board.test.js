@@ -589,3 +589,58 @@ test('Add Subtask from Discord: the channel\'s own in-progress tasks first, then
   list = await B.parentsFor({ channelIds: ['999'], discordUserId: '111111111111111111' }, prisma);
   assert.equal(list[0].why, 'the author\'s');
 });
+
+// ── a card's Storage ──
+test('card storage: files go in, are renamed, downloaded under their name, and deleted', async t => {
+  const CF = require('../src/board/card-files');
+  const bucket = require('../src/bucket');
+  const { memoryBucket } = require('./helpers/memory-bucket');
+  const prisma = await createDb();
+  await B.ensureSchema(prisma);
+  const card = await B.createCard({ name: 'Gojo', kind: 'unit', tasks: [] }, 'Olive', prisma);
+
+  // Without a bucket: small files are kept in the row.
+  const small = await CF.add(card.identifier, { name: 'notes/plan.txt', mime: 'text/plain', data: Buffer.from('hello'), by: 'Olive' }, prisma);
+  assert.deepEqual([small.name, small.size, small.mime, small.by], ['notes-plan.txt', 5, 'text/plain', 'Olive']);
+  assert.deepEqual(await CF.download(card.identifier, small.id, prisma), { url: null, name: 'notes-plan.txt' });
+  assert.equal((await CF.bytes(card.identifier, small.id, prisma)).data.toString(), 'hello');
+  await assert.rejects(CF.add(card.identifier, { name: 'big.bin', data: Buffer.alloc(CF.LIMITS.bytesInDb + 1) }, prisma), { status: 413 });
+  await assert.rejects(CF.add(card.identifier, { name: 'empty.bin', data: Buffer.alloc(0) }, prisma), { status: 400 });
+
+  // With one: files go there, and a download is a signed link that saves under the current name.
+  const mem = memoryBucket();
+  const asked = [];
+  mem.signedUrl = async (key, seconds, opts) => { asked.push({ key, seconds, opts }); return `https://signed.example/${key}`; };
+  bucket.useStore(mem);
+  t.after(() => bucket.useStore(null));
+  const model = await CF.add(card.identifier, { name: 'Gojo.blend', mime: 'weird type', data: Buffer.alloc(2048, 1), by: 'Dana' }, prisma);
+  assert.equal(model.mime, 'application/octet-stream');
+  assert.equal(mem.files.size, 1);
+  const [key] = mem.files.keys();
+  assert.ok(key.startsWith('board-files/'));
+  const renamed = await CF.rename(card.identifier, model.id, '  Gojo final.blend ', prisma);
+  assert.equal(renamed.name, 'Gojo final.blend');
+  const dl = await CF.download(card.identifier, model.id, prisma);
+  assert.deepEqual([dl.url, dl.name], [`https://signed.example/${key}`, 'Gojo final.blend']);
+  assert.deepEqual(asked[0].opts, { download: 'Gojo final.blend' });
+  await assert.rejects(CF.rename(card.identifier, model.id, '   ', prisma), { status: 400 });
+
+  // The list (newest first), the count on the board, and deleting.
+  assert.deepEqual((await CF.list(card.identifier, prisma)).map(f => f.name), ['Gojo final.blend', 'notes-plan.txt']);
+  assert.equal((await B.board(prisma)).cards.find(c => c.id === card.id).files, 2);
+  await CF.remove(card.identifier, model.id, prisma);
+  assert.equal(mem.files.size, 0);
+  await assert.rejects(CF.download(card.identifier, model.id, prisma), { status: 404 });
+  await assert.rejects(CF.list('NOPE-1', prisma), { status: 404 });
+});
+
+test('a signed download link names the file', async () => {
+  const bucket = require('../src/bucket');
+  const keep = { ...process.env };
+  Object.assign(process.env, { BUCKET_NAME: 'b', BUCKET_ENDPOINT: 'https://s3.example.com', BUCKET_ACCESS_KEY_ID: 'k', BUCKET_SECRET_ACCESS_KEY: 's', BUCKET_REGION: 'auto' });
+  try {
+    const url = await bucket.signedUrl('board-files/x/y', 600, new Date('2026-12-01T00:00:00Z'), { download: 'Gojo "final" ✓.blend' });
+    const q = new URL(url).searchParams.get('response-content-disposition');
+    assert.equal(q, `attachment; filename="Gojo _final_ _.blend"; filename*=UTF-8''Gojo%20%22final%22%20%E2%9C%93.blend`);
+  } finally { process.env = keep; }
+});
