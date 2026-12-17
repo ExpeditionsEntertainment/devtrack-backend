@@ -10,6 +10,9 @@
 //             ones were kept in the row as a data URL, and are moved out by moveFiles(). Each has
 //             its own address (GET /:id/files/:fileId) that browsers keep, since a stored
 //             picture never changes
+//   authors   who put each element on the board and when, and who changed it last (by element
+//             id, on the board's row). Noted by the server as saves land, so nobody's copy can
+//             claim otherwise. Elements from before this was kept have none
 //   preview   a small picture of the whole board for the list, made in the browser
 //   project   a named group of boards on the list, so each game or team keeps its own. A board
 //             is in one project or none; deleting a project leaves its boards in none
@@ -76,6 +79,7 @@ async function ensureSchema(prisma = getPrisma()) {
     "createdAt" TIMESTAMP NOT NULL DEFAULT now()
   )`);
   await prisma.$executeRawUnsafe(`ALTER TABLE "Whiteboard" ADD COLUMN IF NOT EXISTS "projectId" TEXT`);
+  await prisma.$executeRawUnsafe(`ALTER TABLE "Whiteboard" ADD COLUMN IF NOT EXISTS "authors" JSONB NOT NULL DEFAULT '{}'::jsonb`);
   ready.add(prisma);
 }
 
@@ -115,17 +119,32 @@ const newer = (a, b) => (b.version > a.version || (b.version === a.version && (b
 // Excalidraw stacks elements by "index", a fractional index that sorts as plain text.
 const byIndex = (a, b) => (a.index && b.index && a.index !== b.index ? (a.index < b.index ? -1 : 1) : 0);
 
-/** Elements merged one by one. changed: whether anything in `incoming` was newer than `stored`. */
+/**
+ * Elements merged one by one. changed: whether anything in `incoming` was newer than `stored`;
+ * added and edited: the ids of the elements that were new, and of those that changed.
+ */
 function merge(stored, incoming) {
   const byId = new Map(stored.map(e => [e.id, e]));
-  let changed = false;
+  const added = [];
+  const edited = [];
   for (const e of incoming) {
     const cur = byId.get(e.id);
     if (cur && newer(cur, e) === cur) continue;
     byId.set(e.id, e);
-    changed = true;
+    (cur ? edited : added).push(e.id);
   }
-  return { elements: [...byId.values()].sort(byIndex), changed };
+  return { elements: [...byId.values()].sort(byIndex), changed: added.length + edited.length > 0, added, edited };
+}
+
+/**
+ * The authors map with these elements noted: a: who added it, at: when; e: who changed it last, et: when.
+ * One already noted that turns up as new again counts as changed.
+ */
+function credit(authors, { added = [], edited = [] }, by, at = new Date().toISOString()) {
+  const out = { ...authors };
+  for (const id of added) out[id] = out[id]?.a ? { ...out[id], e: by || null, et: at } : { a: by || null, at };
+  for (const id of edited) out[id] = { ...out[id], e: by || null, et: at };
+  return out;
 }
 
 const live = elements => elements.filter(e => !e.isDeleted).length;
@@ -138,7 +157,7 @@ const view = r => ({
 async function row(id, prisma) {
   const [r] = await prisma.$queryRawUnsafe(`SELECT * FROM "Whiteboard" WHERE id = $1 AND NOT archived`, String(id));
   if (!r) throw new WhiteboardError(404, 'No such board');
-  return { ...r, elements: json(r.elements), app: json(r.app) };
+  return { ...r, elements: json(r.elements), app: json(r.app), authors: json(r.authors) || {} };
 }
 
 /** Every board, newest change first, without their scenes. */
@@ -196,14 +215,24 @@ async function save(id, { elements, app, baseVersion } = {}, by, prisma = getPri
     const left = new Set(merged.elements.filter(e => !e.isDeleted).map(e => e.id));
     const had = r.elements.filter(e => !e.isDeleted);
     await keepBoard(r, by, H.bigLoss(had.filter(e => !left.has(e.id)).length, had.length, 'shape'), prisma);
+    const authors = JSON.stringify(credit(r.authors, merged, by));
     const n = await prisma.$executeRawUnsafe(`UPDATE "Whiteboard" SET elements = $1::jsonb, app = $2::jsonb, version = version + 1,
-      "updatedBy" = $3, "updatedAt" = now() WHERE id = $4 AND version = $5 AND NOT archived`, body, JSON.stringify(nextApp), by || null, r.id, r.version);
+      "updatedBy" = $3, "updatedAt" = now(), authors = $6::jsonb WHERE id = $4 AND version = $5 AND NOT archived`, body, JSON.stringify(nextApp), by || null, r.id, r.version, authors);
     if (n === 1) {
       const [{ updatedAt }] = await prisma.$queryRawUnsafe(`SELECT "updatedAt" FROM "Whiteboard" WHERE id = $1`, r.id);
       return { version: r.version + 1, updatedAt, ...(behind ? { elements: merged.elements, app: nextApp } : {}), saved: true };
     }
   }
   throw new WhiteboardError(409, 'Others are saving this board right now. Try again in a moment.');
+}
+
+/** Who put one element on the board and when, and who changed it last. Nulls where nothing was noted. */
+async function author(id, elementId, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const [r] = await prisma.$queryRawUnsafe(`SELECT authors -> $2 AS a FROM "Whiteboard" WHERE id = $1 AND NOT archived`, String(id), String(elementId || ''));
+  if (!r) throw new WhiteboardError(404, 'No such board');
+  const a = json(r.a) || {};
+  return { addedBy: a.a ?? null, addedAt: a.at ?? null, changedBy: a.e ?? null, changedAt: a.et ?? null };
 }
 
 // ── earlier versions (history.js) ──
@@ -241,15 +270,19 @@ async function restoreVersion(id, versionId, by, prisma = getPrisma()) {
     const stamp = (e, cur) => ({ ...e, version: Math.max(e.version, cur?.version || 0) + 1, versionNonce: crypto.randomInt(1, 2 ** 31 - 1), updated: Date.now() });
     const now = new Map(r.elements.map(e => [e.id, e]));
     const then = new Set(state.elements.map(e => e.id));
+    const touched = [];
     const elements = [
       ...state.elements.map(e => {
         const cur = now.get(e.id);
-        return cur && !cur.isDeleted && cur.version === e.version && cur.versionNonce === e.versionNonce ? cur : stamp({ ...e, isDeleted: false }, cur);
+        if (cur && !cur.isDeleted && cur.version === e.version && cur.versionNonce === e.versionNonce) return cur;
+        touched.push(e.id);
+        return stamp({ ...e, isDeleted: false }, cur);
       }),
-      ...r.elements.filter(e => !then.has(e.id)).map(e => (e.isDeleted ? e : stamp({ ...e, isDeleted: true }))),
+      ...r.elements.filter(e => !then.has(e.id)).map(e => (e.isDeleted ? e : (touched.push(e.id), stamp({ ...e, isDeleted: true })))),
     ].sort(byIndex);
+    const authors = JSON.stringify(credit(r.authors, { edited: touched }, by));
     const n = await prisma.$executeRawUnsafe(`UPDATE "Whiteboard" SET elements = $1::jsonb, app = $2::jsonb, version = version + 1,
-      "updatedBy" = $3, "updatedAt" = now() WHERE id = $4 AND version = $5 AND NOT archived`, JSON.stringify(elements), JSON.stringify(state.app || {}), by || null, r.id, r.version);
+      "updatedBy" = $3, "updatedAt" = now(), authors = $6::jsonb WHERE id = $4 AND version = $5 AND NOT archived`, JSON.stringify(elements), JSON.stringify(state.app || {}), by || null, r.id, r.version, authors);
     if (n === 1) return get(r.id, prisma);
   }
   throw new WhiteboardError(409, 'Others are saving this board right now. Try again in a moment.');
@@ -460,4 +493,4 @@ async function setPreview(id, dataURL, prisma = getPrisma()) {
   return { ok: true };
 }
 
-module.exports = { LIMITS, WhiteboardError, ensureSchema, merge, list, create, get, save, rename, remove, projects, createProject, renameProject, removeProject, deleted, restore, versions, version, restoreVersion, addFiles, file, files, moveFiles, startMoving, setPreview };
+module.exports = { LIMITS, WhiteboardError, ensureSchema, merge, credit, author, list, create, get, save, rename, remove, projects, createProject, renameProject, removeProject, deleted, restore, versions, version, restoreVersion, addFiles, file, files, moveFiles, startMoving, setPreview };
