@@ -73,6 +73,21 @@ test('the routes: anyone signed in can send, only admins can read and sort', asy
     assert.equal((await call(`/${sent.body.id}`, 'PATCH', { status: 'done' })).body.status, 'done');
     assert.equal((await call(`/${sent.body.id}`, 'DELETE')).status, 200);
     assert.equal((await call('', 'POST', { text: '' })).status, 400);
+    // Everyone sees their own requests, and where they stand, but nobody else's.
+    who = mia;
+    const kept = await call('', 'POST', { text: 'Dark mode', images: [PNG] });
+    await call('', 'POST', { text: 'Bigger fonts' });
+    who = { id: 'u-ada', name: 'Ada', role: 'admin' };
+    await call(`/${kept.body.id}`, 'PATCH', { status: 'declined' });
+    await call('', 'POST', { text: "Ada's own idea" });
+    who = mia;
+    const mine = await call('/mine');
+    assert.equal(mine.status, 200);
+    assert.deepEqual(mine.body.requests.map(r => [r.text, r.status]), [['Bigger fonts', 'new'], ['Dark mode', 'declined']]);
+    assert.deepEqual((await call(`/mine/${kept.body.id}/images`)).body.images, [PNG]);
+    who = { id: 'u-bo', name: 'Bo', role: 'engineer' };
+    assert.deepEqual((await call('/mine')).body.requests, []);
+    assert.equal((await call(`/mine/${kept.body.id}/images`)).status, 404, "someone else's pictures stay hidden");
   } finally {
     server.close();
   }

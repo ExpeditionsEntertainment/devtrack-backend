@@ -1,6 +1,7 @@
 // feature-requests.js
 // Feature requests: anyone signed in can send one from the button on every page (words, and
 // a few pictures); admins see them all on the Admin page and mark where each one stands.
+// Everyone can look back at their own requests and see where each one stands.
 //
 // Pictures are kept with the request as data URLs, the way the Whiteboard keeps its pictures,
 // so there is nothing else to set up. Only raster images: an SVG can carry script.
@@ -76,9 +77,19 @@ async function list(prisma = getPrisma()) {
   return rows.map(view);
 }
 
-async function images(id, prisma = getPrisma()) {
+/** The requests one person sent, newest first, without pictures. */
+async function mine(user, prisma = getPrisma()) {
   await ensureSchema(prisma);
-  const [r] = await prisma.$queryRawUnsafe(`SELECT images FROM "FeatureRequest" WHERE id = $1`, String(id || ''));
+  if (!user?.id) return [];
+  const rows = await prisma.$queryRawUnsafe(`SELECT * FROM "FeatureRequest" WHERE "userId" = $1 ORDER BY "createdAt" DESC LIMIT 200`, String(user.id));
+  return rows.map(view);
+}
+
+/** A request's pictures; with ownerId, only if that person sent it (anyone else gets 404). */
+async function images(id, prisma = getPrisma(), ownerId = null) {
+  await ensureSchema(prisma);
+  const [r] = await prisma.$queryRawUnsafe(`SELECT images FROM "FeatureRequest" WHERE id = $1${ownerId === null ? '' : ' AND "userId" = $2'}`,
+    ...[String(id || ''), ...(ownerId === null ? [] : [String(ownerId)])]);
   if (!r) throw new RequestError(404, 'No such request');
   return json(r.images) || [];
 }
@@ -98,4 +109,4 @@ async function remove(id, prisma = getPrisma()) {
   if (!n) throw new RequestError(404, 'No such request');
 }
 
-module.exports = { LIMITS, STATUSES, RequestError, ensureSchema, create, list, images, setStatus, remove };
+module.exports = { LIMITS, STATUSES, RequestError, ensureSchema, create, list, mine, images, setStatus, remove };
