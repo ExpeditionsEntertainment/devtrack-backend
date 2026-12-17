@@ -31,6 +31,8 @@
 //   GET    /search?q=                      pages and Assets cards, for the @ menu
 //   GET    /cards?refs=ASS-1,ASS-2         the cards a page mentions, as they are now
 //   GET    /cards/:ref/pages               the pages that mention a card
+//   GET    /pages/:id/share                its public link, or null
+//   POST   /pages/:id/share                turn the public link on (its editors); DELETE turns it off
 //   GET    /pages/:id/asset-context?block=&at= what an asset asked for here would be for: its trail, card and update
 //   GET    /pages/:id/asset-requests       the assets asked for from this page, and where they stand
 //   POST   /asset-requests                 ask for one { pageId, blockId, at, title, details, images, noImage, updateId, cardRef }
@@ -173,6 +175,10 @@ function planningRouter({ guard = [auth, requirePageAccess('planning', { roles: 
     res.status(201).json(await P.uploadFile(req.user, req.params.id, { data: req.body, name, type: req.headers['x-file-type'] || req.headers['content-type'] }, db()));
   }));
 
+  router.get('/pages/:id/share', wrap(async (req, res) => res.json(await P.shareOf(req.user, req.params.id, db()))));
+  router.post('/pages/:id/share', wrap(async (req, res) => res.json(await P.share(req.user, req.params.id, db()))));
+  router.delete('/pages/:id/share', wrap(async (req, res) => res.json(await P.unshare(req.user, req.params.id, db()))));
+
   router.get('/pages/:id/asset-context', wrap(async (req, res) => res.json(await R.context(req.user, req.params.id, { block: String(req.query.block || ''), at: String(req.query.at || '') }, db()))));
   router.get('/pages/:id/asset-requests', wrap(async (req, res) => res.json(await R.ofPage(req.user, req.params.id, db()))));
   router.post('/asset-requests', wrap(async (req, res) => {
@@ -245,4 +251,24 @@ function calendarFeedRouter({ prisma } = {}) {
   return router;
 }
 
-module.exports = { planningRouter, calendarFeedRouter };
+/**
+ * A page shared by its public link: /api/shared/<token>, read without signing in. It gives that
+ * one page and nothing else (planning.js shared()); kept out of search engines.
+ */
+function sharedPageRouter({ prisma } = {}) {
+  const router = express.Router();
+  router.get('/:token', async (req, res) => {
+    res.set({ 'X-Robots-Tag': 'noindex, nofollow', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
+    try {
+      const page = await P.shared(String(req.params.token), prisma);
+      if (!page) return res.status(404).json({ error: 'This link no longer works. Ask whoever shared it for a new one.' });
+      res.json(page);
+    } catch (err) {
+      console.error('[Shared page]', err);
+      res.status(500).json({ error: 'The page could not be opened just now.' });
+    }
+  });
+  return router;
+}
+
+module.exports = { planningRouter, calendarFeedRouter, sharedPageRouter };

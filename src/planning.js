@@ -9,6 +9,9 @@
 //              Its body is the editor's own JSON (BlockNote blocks), saved whole.
 //   link       a mention inside a page of another page or of an Assets card (ASS-12), kept
 //              apart so a page can show what links to it
+//   share      a public link to one page (/share/<token> on the dashboard), for someone without
+//              a DevTrack login: they can read that page and nothing else. Its editors turn it
+//              on and off; turning it off and on again makes a new link, and the old one stops.
 //   database   a page of kind 'database': a table of rows with named properties (Status,
 //              Rarity, the Assets card...) and views of them (a table, or a board grouped by
 //              a select property). Each row is a page inside it, with its own body, and
@@ -71,6 +74,10 @@ async function ensureSchema(prisma = getPrisma()) {
     `CREATE INDEX IF NOT EXISTS "PlanPage_parent" ON "PlanPage" ("parentId")`,
     `CREATE INDEX IF NOT EXISTS "PlanSpaceMember_user" ON "PlanSpaceMember" ("userId")`,
     `CREATE INDEX IF NOT EXISTS "PlanLink_target" ON "PlanLink" ("kind", "targetId")`,
+    `CREATE TABLE IF NOT EXISTS "PlanShare" (
+      "token" TEXT PRIMARY KEY, "pageId" TEXT NOT NULL, "createdBy" TEXT, "createdAt" TIMESTAMP NOT NULL DEFAULT now(),
+      "revokedAt" TIMESTAMP, "revokedBy" TEXT)`,
+    `CREATE INDEX IF NOT EXISTS "PlanShare_page" ON "PlanShare" ("pageId")`,
   ]) await prisma.$executeRawUnsafe(sql);
   ready.add(prisma);
 }
@@ -1100,7 +1107,86 @@ async function sweepFiles(prisma = getPrisma(), now = new Date(), store = requir
   return { removed: old.length, bytes: old.reduce((n, f) => n + f.size, 0) };
 }
 
+// ── shared links ──
+
+const shareView = r => (r ? { token: r.token, createdBy: r.createdBy || null, createdAt: r.createdAt } : null);
+async function activeShare(pageId, prisma) {
+  const [r] = await prisma.$queryRawUnsafe(`SELECT * FROM "PlanShare" WHERE "pageId" = $1 AND "revokedAt" IS NULL ORDER BY "createdAt" DESC LIMIT 1`, pageId);
+  return r || null;
+}
+
+/** The page's public link, if it has one (anyone who can read the page can see it). */
+async function shareOf(user, id, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const r = await pageRow(id, prisma);
+  await need(user, r.spaceId, 'viewer', prisma);
+  return { share: shareView(await activeShare(r.id, prisma)) };
+}
+
+/** Turns the public link on (its editors); one that's already on is given back as it is. */
+async function share(user, id, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const r = await pageRow(id, prisma);
+  await need(user, r.spaceId, 'editor', prisma);
+  if (r.kind === 'database') throw new PlanError(400, 'A database can\'t be shared yet. Share one of its rows, or a page.');
+  const had = await activeShare(r.id, prisma);
+  if (had) return { share: shareView(had) };
+  const token = require('crypto').randomBytes(24).toString('base64url');
+  await prisma.$executeRawUnsafe(`INSERT INTO "PlanShare" (token, "pageId", "createdBy") VALUES ($1, $2, $3)`, token, r.id, user?.name || user?.email || null);
+  return { share: shareView(await activeShare(r.id, prisma)) };
+}
+
+/** Turns the public link off: it stops working straight away. */
+async function unshare(user, id, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const r = await pageRow(id, prisma);
+  await need(user, r.spaceId, 'editor', prisma);
+  await prisma.$executeRawUnsafe(`UPDATE "PlanShare" SET "revokedAt" = now(), "revokedBy" = $2 WHERE "pageId" = $1 AND "revokedAt" IS NULL`, r.id, user?.name || user?.email || null);
+  return { share: null };
+}
+
+/**
+ * A shared page as someone without a login sees it: its title, icon and body, and a row's values
+ * in words. Nothing about the teamspace, the pages around it or who wrote it. Null once the link
+ * is off, or the page or its teamspace is in the trash.
+ */
+async function shared(token, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  if (typeof token !== 'string' || !/^[\w-]{20,64}$/.test(token)) return null;
+  const [s] = await prisma.$queryRawUnsafe(`SELECT "pageId" FROM "PlanShare" WHERE token = $1 AND "revokedAt" IS NULL`, token);
+  if (!s) return null;
+  const [r] = await prisma.$queryRawUnsafe(`SELECT p.* FROM "PlanPage" p JOIN "PlanSpace" sp ON sp.id = p."spaceId"
+    WHERE p.id = $1 AND p."archivedAt" IS NULL AND NOT sp.archived`, s.pageId);
+  if (!r || r.kind === 'database') return null;
+  const out = { title: r.title, icon: r.icon || null, doc: json(r.doc), updatedAt: r.updatedAt, props: [] };
+  const db = await databaseOf(r, prisma);
+  if (db) {
+    const values = json(r.props) || {};
+    for (const prop of (json(db.schema) || defaultSchema()).properties || []) {
+      let type = prop.type;
+      let value = values[prop.id] ?? null;
+      // People and cards are shown by name: the page can't look them up without a login.
+      if (value != null && (type === 'person' || type === 'card')) {
+        if (type === 'card') {
+          let name = '';
+          try {
+            const [c] = await prisma.$queryRawUnsafe(`SELECT name FROM "BoardCard" WHERE upper(identifier) = upper($1)`, String(value));
+            name = c?.name || '';
+          } catch { /* no Assets board here */ }
+          value = [String(value), name].filter(Boolean).join(' · ');
+        } else {
+          value = await inWords(prop, value, prisma);
+        }
+        type = 'text';
+      }
+      out.props.push({ id: prop.id, name: prop.name, type, value, ...(prop.options ? { options: prop.options } : {}) });
+    }
+  }
+  return out;
+}
+
 module.exports = {
+  shareOf, share, unshare, shared,
   peekOf, sweepFiles,
   PlanError, LIMITS, ROLES, COLORS, ensureSchema, roleIn, linksIn,
   spaces, createSpace, updateSpace, archiveSpace, deletedSpaces, restoreSpace,

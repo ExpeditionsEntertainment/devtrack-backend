@@ -105,6 +105,8 @@ app.use('/api/whiteboards', require('./routes/whiteboards').whiteboardRouter());
 app.use('/api/plan', require('./routes/planning').planningRouter());
 // Other calendar apps fetch this without signing in: the private token in the address is the key.
 app.use('/api/calendar-feed', require('./routes/planning').calendarFeedRouter());
+// A Planning page shared by its public link: read without signing in, that page only.
+app.use('/api/shared', require('./routes/planning').sharedPageRouter());
 app.use('/api/feature-requests', require('./routes/feature-requests').featureRequestRouter());
 app.use('/api/storage', require('./routes/storage').storageRouter());
 app.use('/api/studio-worker', require('./routes/models').workerRouter());

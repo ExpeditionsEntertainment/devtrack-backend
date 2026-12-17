@@ -565,3 +565,64 @@ test('the cleanup keeps pictures that are in a page’s body, and drops ones tak
     assert.ok(![...mem.files.keys()].map(bucket.urlFor).includes(dropped.url));
   } finally { bucket.useStore(null); }
 });
+
+test('a shared link: that page only, read without signing in, turned off by its editors', async () => {
+  const db = await createDb();
+  const s = await P.createSpace(mia, { name: 'Updates' }, db);
+  await P.setMember(mia, s.id, 'u-leo', 'viewer', db);
+  const units = await P.createPage(mia, s.id, { title: 'Units', kind: 'database', schema: UNITS }, db);
+  const row = await P.createPage(mia, s.id, { parentId: units.id, title: 'Gilgamesh', doc: [para({ type: 'text', text: 'Attacks', styles: {} })] }, db);
+  await P.setProps(mia, row.id, { rarity: 'myth', tags: ['aoe'], card: 'ASS-7', owner: 'u-leo' }, db);
+  const other = await P.createPage(mia, s.id, { title: 'Secret plans' }, db);
+
+  assert.deepEqual(await P.shareOf(mia, row.id, db), { share: null });
+  await assert.rejects(P.share(leo, row.id, db), { status: 403 }, 'a viewer can\'t share');
+  await assert.rejects(P.share(ivy, row.id, db), { status: 404 }, 'nor someone outside the teamspace');
+  await assert.rejects(P.share(mia, units.id, db), { status: 400 }, 'nor a whole database, yet');
+  const { share } = await P.share(mia, row.id, db);
+  assert.ok(share.token.length >= 30);
+  assert.equal((await P.share(mia, row.id, db)).share.token, share.token, 'sharing again gives the same link');
+  assert.equal((await P.shareOf(leo, row.id, db)).share.token, share.token, 'readers see it is shared');
+
+  const seen = await P.shared(share.token, db);
+  assert.equal(seen.title, 'Gilgamesh');
+  assert.equal(seen.doc[0].content[0].text, 'Attacks');
+  assert.deepEqual(Object.keys(seen).sort(), ['doc', 'icon', 'props', 'title', 'updatedAt'], 'nothing about the teamspace, the pages around it or who wrote it');
+  const prop = id => seen.props.find(p => p.id === id);
+  assert.equal(prop('rarity').value, 'myth');
+  assert.equal(prop('rarity').options[0].name, 'Mythic');
+  assert.deepEqual([prop('card').type, prop('card').value], ['text', 'ASS-7 · Ember Knight']);
+  assert.deepEqual([prop('owner').type, prop('owner').value], ['text', 'Leo']);
+  assert.equal(await P.shared('not-a-real-token-at-all-xx', db), null);
+  assert.equal(await P.shared(other.id, db), null, 'a page id is not a link');
+
+  // In the trash it stops; back out of it, it works again. Turned off, it's gone for good.
+  await P.archivePage(mia, row.id, db);
+  assert.equal(await P.shared(share.token, db), null);
+  await P.restorePage(mia, row.id, db);
+  assert.ok(await P.shared(share.token, db));
+  await assert.rejects(P.unshare(leo, row.id, db), { status: 403 });
+  await P.unshare(mia, row.id, db);
+  assert.equal(await P.shared(share.token, db), null);
+  const again = (await P.share(mia, row.id, db)).share.token;
+  assert.notEqual(again, share.token, 'turned on again, it is a new link');
+  assert.equal(await P.shared(share.token, db), null);
+  await P.archiveSpace(mia, s.id, db);
+  assert.equal(await P.shared(again, db), null, 'not once its teamspace is deleted');
+
+  // Over HTTP: no sign-in needed, and kept out of search engines.
+  const { sharedPageRouter } = require('../src/routes/planning');
+  const app = express();
+  app.use('/api/shared', sharedPageRouter({ prisma: db }));
+  const server = app.listen(0);
+  try {
+    const base = `http://127.0.0.1:${server.address().port}/api/shared`;
+    let r = await fetch(`${base}/${again}`);
+    assert.equal(r.status, 404);
+    await P.restoreSpace(mia, s.id, db);
+    r = await fetch(`${base}/${again}`);
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).title, 'Gilgamesh');
+    assert.match(r.headers.get('x-robots-tag'), /noindex/);
+  } finally { server.close(); }
+});
