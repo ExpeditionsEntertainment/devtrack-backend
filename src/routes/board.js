@@ -11,13 +11,14 @@ const auth = require('../middleware/auth');
 const { requirePageAccess } = require('../middleware/page-access');
 const B = require('../board/board');
 const DI = require('../board/delivery-images');
+const CF = require('../board/card-files');
 const T = require('../board/triage');
 const R = require('../asset-requests');
 const devs = require('../devs');
 const notifier = require('../discord-notifier');
 
 const wrap = fn => (req, res) => fn(req, res).catch(err => {
-  if (!(err instanceof B.BoardError) && !(err instanceof devs.DevError) && !(err instanceof R.AssetRequestError)) console.error('[Board]', err);
+  if (!(err instanceof B.BoardError) && !(err instanceof devs.DevError) && !(err instanceof R.AssetRequestError) && !(err instanceof CF.CardFileError)) console.error('[Board]', err);
   res.status(err.status || (err.response?.status === 400 ? 400 : 500)).json({ error: err.status ? err.message : String(err.response?.data?.error || err.message) });
 });
 const who = req => req.user?.name || req.user?.email || null;
@@ -70,6 +71,22 @@ function pageRouter() {
   router.post('/cards', wrap(async (req, res) => res.status(201).json(await B.createCard(req.body || {}, who(req)))));
   router.patch('/cards/:ref', wrap(async (req, res) => res.json(await B.updateCard(req.params.ref, req.body || {}))));
   router.delete('/cards/:ref', wrap(async (req, res) => { await B.archiveCard(req.params.ref); nudgeDots(); res.json({ ok: true }); }));
+  // A card's Storage (card-files.js): any files, uploaded as the raw body (sent as octet-stream, so
+  // the app-wide JSON reader leaves a .json file alone) with its name in x-name and type in x-mime.
+  router.get('/cards/:ref/files', wrap(async (req, res) => res.json({ files: await CF.list(req.params.ref) })));
+  router.post('/cards/:ref/files', express.raw({ type: () => true, limit: CF.LIMITS.bytes }), wrap(async (req, res) => {
+    res.status(201).json(await CF.add(req.params.ref, { name: header(req, 'x-name'), mime: header(req, 'x-mime'), data: req.body, by: who(req) }));
+  }));
+  router.patch('/cards/:ref/files/:id', wrap(async (req, res) => res.json(await CF.rename(req.params.ref, req.params.id, req.body?.name))));
+  router.delete('/cards/:ref/files/:id', wrap(async (req, res) => res.json(await CF.remove(req.params.ref, req.params.id))));
+  router.get('/cards/:ref/files/:id/download', wrap(async (req, res) => res.json(await CF.download(req.params.ref, req.params.id))));
+  router.get('/cards/:ref/files/:id/raw', wrap(async (req, res) => {
+    const f = await CF.bytes(req.params.ref, req.params.id);
+    res.set('Content-Type', f.mime);
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.attachment(f.name);
+    res.send(f.data);
+  }));
   router.post('/cards/:ref/tasks', wrap(async (req, res) => res.status(201).json(await B.addTask(req.params.ref, { name: req.body?.name, parentId: req.body?.parentId }, who(req)))));
 
   // Tasks and subtasks: a status (with the dev; blocking takes a reason, and unblocking a resolution), a new name,

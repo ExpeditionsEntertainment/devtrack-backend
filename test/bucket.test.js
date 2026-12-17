@@ -276,3 +276,25 @@ test('/api/storage: admins read it, change the rules and clean up; others are tu
     server.close();
   }
 });
+
+test('a download link signs the same as Amazon\'s own signer, name and all', async () => {
+  const { SignatureV4 } = require('@smithy/signature-v4');
+  const { Sha256 } = require('@aws-crypto/sha256-js');
+  const saved = { ...process.env };
+  Object.assign(process.env, { BUCKET_ENDPOINT: 'https://acc.r2.cloudflarestorage.com', BUCKET_NAME: 'devtrack', BUCKET_REGION: 'auto',
+    BUCKET_ACCESS_KEY_ID: 'AKIDEXAMPLE', BUCKET_SECRET_ACCESS_KEY: 'secretEXAMPLE' });
+  try {
+    const now = new Date('2026-12-17T04:00:00Z');
+    const signer = new SignatureV4({ service: 's3', region: 'auto', sha256: Sha256, credentials: { accessKeyId: 'AKIDEXAMPLE', secretAccessKey: 'secretEXAMPLE' }, uriEscapePath: false, applyChecksum: false });
+    for (const opts of [{}, { download: 'Gojo "final" ✓.blend' }]) {
+      const mine = new URL(await bucket.signedUrl('board-files/card-1/file-1-ab12', 600, now, opts));
+      const query = opts.download ? { 'response-content-disposition': mine.searchParams.get('response-content-disposition') } : {};
+      const theirs = await signer.presign({ method: 'GET', protocol: 'https:', hostname: mine.hostname, path: mine.pathname,
+        headers: { host: mine.hostname, 'x-amz-content-sha256': 'UNSIGNED-PAYLOAD' }, query },
+      { signingDate: now, expiresIn: 600, unsignableHeaders: new Set(['x-amz-content-sha256']), unhoistableHeaders: new Set(['x-amz-content-sha256']) });
+      assert.equal(mine.searchParams.get('X-Amz-Signature'), theirs.query['X-Amz-Signature']);
+    }
+  } finally {
+    process.env = saved;
+  }
+});

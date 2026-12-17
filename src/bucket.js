@@ -125,8 +125,12 @@ const rfc3986 = s => encodeURIComponent(s).replace(/[!'()*]/g, c => `%${c.charCo
 const hmac = (k, s) => crypto.createHmac('sha256', k).update(s).digest();
 const sha256 = s => crypto.createHash('sha256').update(s).digest('hex');
 
-async function signedUrl(key, seconds = 3600, now = new Date()) {
-  if (override) return override.signedUrl(key, seconds);
+// download: save it under this file name (S3's response-content-disposition) rather than show it.
+// Content-Disposition for a download: a plain-ASCII name for old browsers and the real one (RFC 5987).
+const attachment = name => `attachment; filename="${String(name).replace(/[^\x20-\x7e]|["\\]/g, '_')}"; filename*=UTF-8''${rfc3986(String(name))}`;
+
+async function signedUrl(key, seconds = 3600, now = new Date(), { download } = {}) {
+  if (override) return override.signedUrl(key, seconds, { download });
   const e = env();
   // Virtual-hosted style: the bucket is part of the host name.
   const host = `${e.bucket}.${new URL(e.endpoint).host}`;
@@ -137,6 +141,7 @@ async function signedUrl(key, seconds = 3600, now = new Date()) {
   const query = Object.entries({
     'X-Amz-Algorithm': 'AWS4-HMAC-SHA256', 'X-Amz-Credential': `${e.key}/${scope}`, 'X-Amz-Date': t,
     'X-Amz-Expires': String(seconds), 'X-Amz-SignedHeaders': 'host',
+    ...(download ? { 'response-content-disposition': attachment(download) } : {}),
   }).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => `${rfc3986(k)}=${rfc3986(v)}`).join('&');
   const request = ['GET', path, query, `host:${host}`, '', 'host', 'UNSIGNED-PAYLOAD'].join('\n');
   const toSign = ['AWS4-HMAC-SHA256', t, scope, sha256(request)].join('\n');

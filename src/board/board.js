@@ -348,6 +348,7 @@ async function board(prisma = getPrisma(), now = new Date()) {
   };
 
   const updateName = new Map(updates.map(u => [u.id, u.name]));
+  const fileCounts = await require('./card-files').counts(prisma);
   const cards = cardRows.map(c => {
     const tasks = taskRows.filter(t => t.cardId === c.id && !t.parentId).map(t => item(t, 1)).sort(byBoardOrder);
     const all = tasks.flatMap(itemsOf).map(i => i.x);
@@ -358,6 +359,7 @@ async function board(prisma = getPrisma(), now = new Date()) {
       rarity: c.rarity || null, element: c.element || null, category: c.category || null, notionUrl: c.notionUrl || null, createdAt: c.createdAt,
       baseImage: cardImages.filter(im => im.kind === 'base').at(-1) || null,
       images: cardImages.filter(im => im.kind === 'ref'), notes: notes.get(c.id)?.text || '',
+      files: fileCounts.get(c.id) || 0,
       tasks,
       counts: { ...countOf(all), total: all.length },
     };
