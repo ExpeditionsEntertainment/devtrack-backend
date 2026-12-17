@@ -76,6 +76,7 @@ function whiteboardRouter({ guard = [auth, requirePageAccess('whiteboard', { rol
   }));
   router.get('/deleted', wrap(async (req, res) => res.json(await W.deleted(db()))));
   router.get('/:id', wrap(async (req, res) => res.json(await W.get(req.params.id, db()))));
+  router.get('/:id/elements/:elementId/author', wrap(async (req, res) => res.json(await W.author(req.params.id, req.params.elementId, db()))));
   router.put('/:id/scene', wrap(async (req, res) => {
     const out = await W.save(req.params.id, req.body || {}, who(req), db());
     if (out.saved) announce(req.params.id, 'scene', req, out.version);

@@ -324,3 +324,47 @@ test('one picture at its own address, kept by the browser', async t => {
   assert.deepEqual(Buffer.from(await res.arrayBuffer()), PNG_BYTES);
   assert.equal((await get('nope')).status, 404);
 });
+
+test('each element remembers who put it there and who changed it last', async t => {
+  const prisma = await createDb();
+  const board = await W.create('Who', 'Olive', prisma);
+  await W.save(board.id, { elements: [el('1', 1), el('2', 1)], baseVersion: 0 }, 'Olive', prisma);
+  const one = await W.author(board.id, '1', prisma);
+  assert.equal(one.addedBy, 'Olive');
+  assert.ok(Date.now() - new Date(one.addedAt).getTime() < 60_000);
+  assert.deepEqual([one.changedBy, one.changedAt], [null, null]);
+
+  // Dana moves 1; her copy also sends 2 unchanged, which changes nothing about 2.
+  await W.save(board.id, { elements: [el('1', 2, { x: 5 }), el('2', 1)], baseVersion: 1 }, 'Dana', prisma);
+  const moved = await W.author(board.id, '1', prisma);
+  assert.deepEqual([moved.addedBy, moved.changedBy], ['Olive', 'Dana']);
+  assert.ok(moved.changedAt);
+  assert.equal((await W.author(board.id, '2', prisma)).changedBy, null);
+
+  // An older copy sent again is no change; nor is a save that loses the merge.
+  await W.save(board.id, { elements: [el('1', 1)], baseVersion: 2 }, 'Mia', prisma);
+  assert.equal((await W.author(board.id, '1', prisma)).changedBy, 'Dana');
+
+  // Elements from before any of this was noted, and ones that were never there.
+  await prisma.$executeRawUnsafe(`UPDATE "Whiteboard" SET authors = '{}'::jsonb WHERE id = $1`, board.id);
+  assert.deepEqual(await W.author(board.id, '1', prisma), { addedBy: null, addedAt: null, changedBy: null, changedAt: null });
+  await W.save(board.id, { elements: [el('1', 3)], baseVersion: 2 }, 'Mia', prisma);
+  assert.deepEqual([(await W.author(board.id, '1', prisma)).addedBy, (await W.author(board.id, '1', prisma)).changedBy], [null, 'Mia']);
+  await assert.rejects(W.author('nope', '1', prisma), { status: 404 });
+
+  // Putting an older version back counts as a change by whoever did it.
+  const [v] = (await W.versions(board.id, prisma)).versions.slice(-1);
+  await W.restoreVersion(board.id, v.id, 'Ada', prisma);
+  assert.equal((await W.author(board.id, '1', prisma)).changedBy, 'Ada');
+  assert.equal(W.credit({ x: { a: 'Olive', at: 't0' } }, { added: ['x'] }, 'Dana', 't1').x.a, 'Olive', 'one already noted keeps who added it');
+
+  // The route: signed in.
+  const app = express();
+  app.use('/api/whiteboards', whiteboardRouter({ prisma }));
+  const server = await new Promise(resolve => { const s = app.listen(0, () => resolve(s)); });
+  t.after(() => server.close());
+  const token = jwt.sign({ id: 'u-admin', name: 'Ada Admin', role: 'admin' }, process.env.JWT_SECRET);
+  const url = `http://localhost:${server.address().port}/api/whiteboards/${board.id}/elements/1/author`;
+  assert.equal((await fetch(url)).status, 401);
+  assert.equal((await (await fetch(url, { headers: { Authorization: `Bearer ${token}` } })).json()).changedBy, 'Ada');
+});
