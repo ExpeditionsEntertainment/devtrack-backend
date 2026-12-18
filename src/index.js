@@ -49,6 +49,13 @@ app.use(cors({
   // Whiteboard pictures each have their own address, so this saves one per picture per visit.
   maxAge: 7200,
 }));
+// Answers are squeezed (gzip/brotli) before they go out: lists and whiteboards are JSON, which
+// shrinks 5 to 10 times, and Railway bills what leaves the service. Live updates (/api/events)
+// stay as they are, so each one is sent the moment it happens; pictures and files are already packed.
+app.use(require('compression')({
+  filter: (req, res) => !req.path.startsWith('/api/events') && !String(res.getHeader('Content-Type') || '').startsWith('text/event-stream')
+    && require('compression').filter(req, res),
+}));
 // Roblox game content dumps can be larger than the default 100kb JSON limit.
 app.use('/api/roblox-dump/webhook', express.json({ limit: '10mb' }));
 

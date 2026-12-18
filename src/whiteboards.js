@@ -185,6 +185,36 @@ async function create(name, by, prisma = getPrisma(), projectId = null) {
   return view({ ...(await row(id, prisma)), shapes: 0 });
 }
 
+// Which shapes each recent save changed, per board, so an open board can fetch just those
+// (changes()) instead of the whole scene after every save. Kept in memory: after a restart, or
+// for a change saved some other way (a version put back), the whole scene is sent instead.
+const JOURNAL = 200;
+const journal = new Map(); // boardId -> [{ version, ids }]
+function note(boardId, version, ids) {
+  const list = journal.get(boardId) || [];
+  list.push({ version, ids });
+  if (list.length > JOURNAL) list.splice(0, list.length - JOURNAL);
+  journal.set(boardId, list);
+}
+
+/**
+ * What changed on a board since version `since`: { partial: true, elements } with only the shapes
+ * saved since then (deleted ones included, marked), or { partial: false, elements } with all of
+ * them when that can't be told. Either way with the board's name, version, app and who saved last.
+ */
+async function changes(id, since, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const r = await row(id, prisma);
+  const head = { id: r.id, name: r.name, version: r.version, app: r.app, updatedBy: r.updatedBy || null, updatedAt: r.updatedAt };
+  const from = Number(since);
+  if (Number.isInteger(from) && from === r.version) return { ...head, partial: true, elements: [] };
+  const list = (journal.get(r.id) || []).filter(j => j.version > from && j.version <= r.version);
+  const covered = Number.isInteger(from) && from < r.version && list.length === r.version - from;
+  if (!covered) return { ...head, partial: false, elements: r.elements };
+  const ids = new Set(list.flatMap(j => j.ids));
+  return { ...head, partial: true, elements: r.elements.filter(e => ids.has(e.id)) };
+}
+
 /** One board with its scene, and the ids of the pictures it has stored. */
 async function get(id, prisma = getPrisma()) {
   await ensureSchema(prisma);
@@ -219,6 +249,7 @@ async function save(id, { elements, app, baseVersion } = {}, by, prisma = getPri
     const n = await prisma.$executeRawUnsafe(`UPDATE "Whiteboard" SET elements = $1::jsonb, app = $2::jsonb, version = version + 1,
       "updatedBy" = $3, "updatedAt" = now(), authors = $6::jsonb WHERE id = $4 AND version = $5 AND NOT archived`, body, JSON.stringify(nextApp), by || null, r.id, r.version, authors);
     if (n === 1) {
+      note(r.id, r.version + 1, [...merged.added, ...merged.edited]);
       const [{ updatedAt }] = await prisma.$queryRawUnsafe(`SELECT "updatedAt" FROM "Whiteboard" WHERE id = $1`, r.id);
       return { version: r.version + 1, updatedAt, ...(behind ? { elements: merged.elements, app: nextApp } : {}), saved: true };
     }
@@ -493,4 +524,4 @@ async function setPreview(id, dataURL, prisma = getPrisma()) {
   return { ok: true };
 }
 
-module.exports = { LIMITS, WhiteboardError, ensureSchema, merge, credit, author, list, create, get, save, rename, remove, projects, createProject, renameProject, removeProject, deleted, restore, versions, version, restoreVersion, addFiles, file, files, moveFiles, startMoving, setPreview };
+module.exports = { LIMITS, WhiteboardError, ensureSchema, merge, credit, author, list, create, get, changes, save, rename, remove, projects, createProject, renameProject, removeProject, deleted, restore, versions, version, restoreVersion, addFiles, file, files, moveFiles, startMoving, setPreview };
