@@ -85,6 +85,31 @@ test('two people saving from the same version both keep their work', async () =>
   assert.deepEqual([same.version, same.saved], [3, false]);
 });
 
+test('an open board catches up on just the shapes saved since its version', async () => {
+  const prisma = await createDb();
+  const board = await W.create('Catch up', 'Olive', prisma);
+  await W.save(board.id, { elements: [el('1', 1), el('2', 1), el('3', 1)], baseVersion: 0 }, 'Olive', prisma);
+  await W.save(board.id, { elements: [el('2', 2, { x: 5 })], baseVersion: 1 }, 'Olive', prisma);
+  await W.save(board.id, { elements: [el('3', 2, { isDeleted: true }), el('4', 1)], baseVersion: 2 }, 'Dana', prisma);
+
+  const two = await W.changes(board.id, 1, prisma);
+  assert.equal(two.partial, true);
+  assert.equal(two.version, 3);
+  assert.deepEqual(two.elements.map(e => [e.id, e.version, !!e.isDeleted]), [['2', 2, false], ['3', 2, true], ['4', 1, false]], 'changed, deleted and new shapes, not the untouched one');
+  assert.equal(two.updatedBy, 'Dana');
+  assert.deepEqual((await W.changes(board.id, 3, prisma)).elements, [], 'up to date: nothing');
+  // Further back than anyone noted (or a bad version): the whole scene.
+  for (const since of [0 - 1, 'x', 99]) {
+    const all = await W.changes(board.id, since, prisma);
+    assert.deepEqual([all.partial, all.elements.length], [false, 4], String(since));
+  }
+  // A version put back doesn't go through save(), so the gap means the whole scene.
+  const db2 = await createDb();
+  const other = await W.create('Other', 'Olive', db2);
+  await db2.$executeRawUnsafe(`UPDATE "Whiteboard" SET version = 5 WHERE id = $1`, other.id);
+  assert.equal((await W.changes(other.id, 2, db2)).partial, false);
+});
+
 test('saves at the same moment are retried, not lost', async () => {
   const prisma = await createDb();
   const board = await W.create('Busy', 'Olive', prisma);

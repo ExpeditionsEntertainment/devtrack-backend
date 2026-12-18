@@ -4,6 +4,7 @@
 //   GET    /                  the boards, without their scenes
 //   POST   /                  a new board { name, projectId? }
 //   GET    /:id               one board and its scene
+//   GET    /:id/changes?since=N  only the shapes saved since version N (the whole scene when that is unknown)
 //   PUT    /:id/scene         save { elements, app, baseVersion }: merged element by element
 //   PATCH  /:id               rename or move { name?, projectId? } (projectId null: no project)
 //   GET    /projects          the projects boards are grouped in, with how many boards each has
@@ -76,6 +77,8 @@ function whiteboardRouter({ guard = [auth, requirePageAccess('whiteboard', { rol
   }));
   router.get('/deleted', wrap(async (req, res) => res.json(await W.deleted(db()))));
   router.get('/:id', wrap(async (req, res) => res.json(await W.get(req.params.id, db()))));
+  // An open board catching up: only the shapes saved since ?since=<version> (see W.changes).
+  router.get('/:id/changes', wrap(async (req, res) => res.json(await W.changes(req.params.id, req.query.since, db()))));
   router.get('/:id/elements/:elementId/author', wrap(async (req, res) => res.json(await W.author(req.params.id, req.params.elementId, db()))));
   router.put('/:id/scene', wrap(async (req, res) => {
     const out = await W.save(req.params.id, req.body || {}, who(req), db());

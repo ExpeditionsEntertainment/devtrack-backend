@@ -2,9 +2,11 @@
 // Runs Blender with no window, one job at a time, for the model viewer.
 //
 // BLENDER_PATH points at a Blender that is already installed. Without it, on
-// Linux (Railway), the official build is downloaded on first use (and shortly
-// after start-up) into BLENDER_DIR, by default the temp folder. That is about
-// 385 MB, once per deploy. railpack.json installs the system libraries it needs.
+// Linux (Railway), the official build is downloaded the first time a model needs it, into
+// BLENDER_DIR, by default the temp folder. That is about 385 MB, unpacked to about 1 GB, so it
+// isn't fetched at start-up any more: Railway counts those freshly written files as memory for
+// hours, and every deploy paid for them even when nobody opened a model. BLENDER_PREFETCH=true
+// fetches it at start-up again. railpack.json installs the system libraries it needs.
 //
 // Where from: download.blender.org first, then Blender's official mirrors (blender.org sits behind
 // Cloudflare, which turned Railway away with HTTP 403 on 2026-11-19). BLENDER_URL is tried before
@@ -189,9 +191,10 @@ function runExport(blend, plan, outName) {
   });
 }
 
-// Fetch Blender ahead of the first model, so nobody waits for the download.
+// Fetch Blender ahead of the first model, so nobody waits for the download: only when
+// BLENDER_PREFETCH=true (see the top of this file for why it's off).
 function prefetch() {
-  if (process.env.BLENDER_PATH || process.platform !== 'linux') return;
+  if (process.env.BLENDER_PREFETCH !== 'true' || process.env.BLENDER_PATH || process.platform !== 'linux') return;
   setTimeout(() => blenderPath().catch(err => console.error('[Blender]', err.message)), 30 * 1000);
 }
 
