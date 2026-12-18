@@ -78,6 +78,12 @@ function pageRouter() {
     res.status(201).json(await CF.add(req.params.ref, { name: header(req, 'x-name'), mime: header(req, 'x-mime'), data: req.body, by: who(req) }));
   }));
   router.patch('/cards/:ref/files/:id', wrap(async (req, res) => res.json(await CF.rename(req.params.ref, req.params.id, req.body?.name))));
+  router.put('/cards/:ref/files/:id/tags', wrap(async (req, res) => res.json(await CF.setTags(req.params.ref, req.params.id, req.body?.tags))));
+  // The tags that sort Storage files, one list for the whole board.
+  router.get('/file-tags', wrap(async (_req, res) => res.json({ tags: await CF.tagList(), colors: CF.TAG_COLORS })));
+  router.post('/file-tags', wrap(async (req, res) => res.status(201).json(await CF.tagAdd(req.body))));
+  router.patch('/file-tags/:id', wrap(async (req, res) => res.json(await CF.tagEdit(req.params.id, req.body))));
+  router.delete('/file-tags/:id', wrap(async (req, res) => res.json(await CF.tagRemove(req.params.id))));
   router.delete('/cards/:ref/files/:id', wrap(async (req, res) => res.json(await CF.remove(req.params.ref, req.params.id))));
   router.get('/cards/:ref/files/:id/download', wrap(async (req, res) => res.json(await CF.download(req.params.ref, req.params.id))));
   router.get('/cards/:ref/files/:id/raw', wrap(async (req, res) => {
