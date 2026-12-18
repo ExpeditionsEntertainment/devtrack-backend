@@ -644,3 +644,39 @@ test('a signed download link names the file', async () => {
     assert.equal(q, `attachment; filename="Gojo _final_ _.blend"; filename*=UTF-8''Gojo%20%22final%22%20%E2%9C%93.blend`);
   } finally { process.env = keep; }
 });
+
+test('card storage tags: one list for the board, put on files, renamed and deleted', async () => {
+  const CF = require('../src/board/card-files');
+  const prisma = await createDb();
+  await B.ensureSchema(prisma);
+  const a = await B.createCard({ name: 'Gojo', kind: 'unit', tasks: [] }, 'Olive', prisma);
+  const b = await B.createCard({ name: 'Sukuna', kind: 'unit', tasks: [] }, 'Olive', prisma);
+  const fa = await CF.add(a.identifier, { name: 'a.blend', data: Buffer.from('a') }, prisma);
+  const fb = await CF.add(b.identifier, { name: 'b.png', data: Buffer.from('b') }, prisma);
+  assert.deepEqual(fa.tags, []);
+
+  const final = await CF.tagAdd({ name: '  Final ', color: 'green' }, prisma);
+  const ref = await CF.tagAdd({ name: 'Reference', color: 'not a colour' }, prisma);
+  assert.deepEqual([final.name, final.color, ref.color], ['Final', 'green', 'slate']);
+  await assert.rejects(CF.tagAdd({ name: 'final' }, prisma), { status: 409 });
+  await assert.rejects(CF.tagAdd({ name: ' ' }, prisma), { status: 400 });
+
+  // The same tags go on files on different cards; listed in name order.
+  assert.deepEqual((await CF.setTags(a.identifier, fa.id, [ref.id, final.id, final.id], prisma)).tags, [final.id, ref.id]);
+  await CF.setTags(b.identifier, fb.id, [final.id], prisma);
+  assert.deepEqual((await CF.list(a.identifier, prisma))[0].tags, [final.id, ref.id]);
+  await assert.rejects(CF.setTags(a.identifier, fa.id, ['nope'], prisma), { status: 400 });
+  await assert.rejects(CF.setTags(b.identifier, fa.id, [], prisma), { status: 404 }); // not that card's file
+  assert.deepEqual((await CF.tagList(prisma)).map(t => [t.name, t.files]), [['Final', 2], ['Reference', 1]]);
+
+  // Renaming keeps it on its files; a clash is refused; a colour alone can change.
+  await CF.tagEdit(final.id, { name: 'Done' }, prisma);
+  await assert.rejects(CF.tagEdit(final.id, { name: 'REFERENCE' }, prisma), { status: 409 });
+  assert.deepEqual(await CF.tagEdit(final.id, { color: 'blue' }, prisma), { id: final.id, name: 'Done', color: 'blue', files: 2 });
+
+  // Deleting a tag takes it off every file, and the files stay; deleting a file drops its tags.
+  await CF.tagRemove(ref.id, prisma);
+  assert.deepEqual((await CF.list(a.identifier, prisma))[0].tags, [final.id]);
+  await CF.remove(a.identifier, fa.id, prisma);
+  assert.deepEqual((await CF.tagList(prisma)).map(t => [t.name, t.files]), [['Done', 1]]);
+});
