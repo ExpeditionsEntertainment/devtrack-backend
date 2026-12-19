@@ -116,6 +116,8 @@ app.use('/api/calendar-feed', require('./routes/planning').calendarFeedRouter())
 app.use('/api/shared', require('./routes/planning').sharedPageRouter());
 app.use('/api/feature-requests', require('./routes/feature-requests').featureRequestRouter());
 app.use('/api/storage', require('./routes/storage').storageRouter());
+// The search box on every page: each person finds only what they can open (src/search.js).
+app.use('/api/search', require('./routes/search').searchRouter());
 app.use('/api/studio-worker', require('./routes/models').workerRouter());
 
 app.get('/api/health', (req, res) => {

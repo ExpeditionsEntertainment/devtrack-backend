@@ -25,7 +25,7 @@ test('a planner is let into Planning, the Whiteboard and their own account, and 
   const [server, url] = await serve(app);
   try {
     const got = async (path, role) => (await fetch(url + path, { headers: as(role) })).status;
-    for (const path of ['/api/plan/spaces', '/api/plan/pages/1?x=/api/reports', '/api/whiteboards', '/api/whiteboards/1', '/api/auth/me', '/api/events']) assert.equal(await got(path, 'planner'), 200, path);
+    for (const path of ['/api/plan/spaces', '/api/plan/pages/1?x=/api/reports', '/api/whiteboards', '/api/whiteboards/1', '/api/auth/me', '/api/events', '/api/search?q=x']) assert.equal(await got(path, 'planner'), 200, path);
     for (const path of ['/api/reports', '/api/tasks', '/api/users', '/api/messages/1', '/api/history/activity/feed', '/api/board', '/api/devs', '/api/models', '/api/revenue', '/api/payouts',
       '/uploads/a.png', '/api/planner', '/api/reports?x=/api/plan', '/api/auth/users/1', '/api/something-new']) assert.equal(await got(path, 'planner'), 403, path);
     assert.equal(await got('/api/reports', 'reviewer'), 200);
