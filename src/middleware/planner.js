@@ -3,7 +3,7 @@
 // anyone signed in, so a planner is let into the addresses listed here and refused everywhere
 // else (middleware/auth.js). Anything added later is closed to planners until it is listed.
 
-const OPEN = ['/api/plan', '/api/whiteboards', '/api/auth', '/api/events', '/api/feature-requests'];
+const OPEN = ['/api/plan', '/api/whiteboards', '/api/auth', '/api/events', '/api/feature-requests', '/api/search'];
 // What a planner's live updates carry: the rest is about reports, tasks and the Assets board.
 const EVENTS = new Set(['connected', 'ping', 'plan.changed', 'whiteboard.changed', 'whiteboard.pointer', 'asset-request.changed']);
 
