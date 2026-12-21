@@ -148,6 +148,46 @@ test('turning one down takes a reason, the planner sees it, and it can come back
   assert.equal((await R.reopen(r.id, s.db)).status, 'new');
 });
 
+test('asset types: three to start with, anyone asking can add one, and a request keeps its type', async () => {
+  const s = await setup();
+  assert.deepEqual((await R.types(s.db)).map(t => t.name), ['Enemy', 'Icon', 'Model']);
+  const vfx = await R.addType(mia, '  VFX  ', s.db);
+  assert.equal(vfx.name, 'VFX');
+  assert.equal((await R.addType(leo, 'vfx', s.db)).id, vfx.id, 'the same name in another case is the same type');
+  await assert.rejects(R.addType(mia, '   ', s.db), { status: 400 });
+  assert.deepEqual((await R.types(s.db)).map(t => t.name), ['Enemy', 'Icon', 'Model', 'VFX']);
+
+  const r = await R.create(mia, { pageId: s.inner.id, title: 'Frost aura', images: [{ data: PNG }], assetType: 'vfx' }, s.db, noStore);
+  assert.equal(r.assetType, 'VFX', 'kept as the list spells it');
+  await assert.rejects(R.create(mia, { pageId: s.inner.id, title: 'X', images: [{ data: PNG }], assetType: 'Sound' }, s.db, noStore), { status: 400 });
+  const old = await R.create(mia, { pageId: s.inner.id, title: 'No type', images: [{ data: PNG }] }, s.db, noStore);
+  assert.equal(old.assetType, null, 'a request from before types still goes through');
+  assert.equal((await R.list(s.db)).open.find(x => x.id === r.id).assetType, 'VFX');
+});
+
+test('whoever sent a request can fix it while it waits; nobody else, and not once it is dealt with', async () => {
+  const s = await setup();
+  const r = await R.create(mia, { pageId: s.inner.id, title: 'Frost arua', details: 'Blue', images: [{ data: PNG }], assetType: 'Icon' }, s.db, noStore);
+  const mine = (await R.ofPage(mia, s.inner.id, s.db)).find(x => x.id === r.id);
+  assert.deepEqual([mine.canEdit, mine.details, mine.assetType], [true, 'Blue', 'Icon']);
+  assert.equal((await R.ofPage(leo, s.inner.id, s.db)).find(x => x.id === r.id).canEdit, false);
+
+  const fixed = await R.edit(mia, r.id, { title: ' Frost  aura ', assetType: 'Model' }, s.db);
+  assert.deepEqual([fixed.title, fixed.details, fixed.assetType, !!fixed.editedAt], ['Frost aura', 'Blue', 'Model', true]);
+  await assert.rejects(R.edit(leo, r.id, { title: 'Mine now' }, s.db), { status: 403 });
+  assert.equal((await R.edit(owner, r.id, { details: 'Pale blue' }, s.db)).details, 'Pale blue', 'a site admin can tidy it up too');
+  await assert.rejects(R.edit(mia, r.id, { title: '  ' }, s.db), { status: 400 });
+  await assert.rejects(R.edit(mia, r.id, { assetType: 'Nope' }, s.db), { status: 400 });
+
+  // Described without a picture: the description still has to say enough.
+  const described = await R.create(mia, { pageId: s.inner.id, title: 'Snow', details: 'A long enough description here', noImage: true }, s.db, noStore);
+  await assert.rejects(R.edit(mia, described.id, { details: 'Too short' }, s.db), { status: 400 });
+
+  await R.decline(r.id, 'Not this update', 'Owner', s.db);
+  await assert.rejects(R.edit(mia, r.id, { title: 'Again' }, s.db), { status: 409 });
+  assert.equal((await R.ofPage(mia, s.inner.id, s.db)).find(x => x.id === r.id).canEdit, false);
+});
+
 test('over HTTP, with pictures bigger than a page may be', async () => {
   const s = await setup();
   const app = express();
@@ -163,5 +203,11 @@ test('over HTTP, with pictures bigger than a page may be', async () => {
     const bad = await post({ pageId: s.inner.id, title: 'Petals' });
     assert.deepEqual([bad.status, (await bad.json()).error], [400, 'Add a picture, or tick No image and describe it']);
     assert.equal((await (await fetch(`${base}/pages/${s.inner.id}/asset-requests`)).json()).length, 1);
+    const send = (method, path, body) => fetch(`${base}${path}`, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    assert.deepEqual((await (await fetch(`${base}/asset-types`)).json()).map(t => t.name), ['Enemy', 'Icon', 'Model']);
+    assert.equal((await (await send('POST', '/asset-types', { name: 'Map' })).json()).name, 'Map');
+    const made = await (await post({ pageId: s.inner.id, title: 'Petal', images: [{ data: PNG }], assetType: 'Map' })).json();
+    const patched = await send('PATCH', `/asset-requests/${made.id}`, { title: 'Petals' });
+    assert.deepEqual([patched.status, (await patched.json()).title], [200, 'Petals']);
   } finally { server.close(); }
 });

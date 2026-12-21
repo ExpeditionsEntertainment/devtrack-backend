@@ -11,14 +11,19 @@
 // and points at the update and the Assets card it's for, worked out from the page and changeable
 // before it's sent.
 //
+// Each has a type (Icon, Enemy, Model…) from a list everyone shares and anyone asking can add to.
+// Whoever sent one can fix its name, details and type while it's still waiting.
+//
 // On the board a request is taken on (onto a task that's there, a new task on a card, or a new card,
 // with its pictures and words copied over), or turned down with a reason; either can be undone.
 
 const { getPrisma, newId } = require('./assets/db');
+const { hasRole } = require('./middleware/roles');
 const P = require('./planning');
 const B = require('./board/board');
 
-const LIMITS = { title: 80, details: 4000, least: 20, images: 4, reply: 500 };
+const LIMITS = { title: 80, details: 4000, least: 20, images: 4, reply: 500, typeName: 32, types: 100 };
+const DEFAULT_TYPES = ['Icon', 'Enemy', 'Model'];
 const IMAGE = /^data:image\/(?:png|jpeg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/;
 
 class AssetRequestError extends Error {
@@ -38,6 +43,14 @@ async function ensureSchema(prisma = getPrisma()) {
     "createdAt" TIMESTAMP NOT NULL DEFAULT now())`);
   await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "AssetRequest_status" ON "AssetRequest" ("status", "createdAt")`);
   await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "AssetRequest_page" ON "AssetRequest" ("pageId")`);
+  await prisma.$executeRawUnsafe(`ALTER TABLE "AssetRequest" ADD COLUMN IF NOT EXISTS "assetType" TEXT`);
+  await prisma.$executeRawUnsafe(`ALTER TABLE "AssetRequest" ADD COLUMN IF NOT EXISTS "editedAt" TIMESTAMP`);
+  await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "AssetType" (
+    "id" TEXT PRIMARY KEY, "name" TEXT NOT NULL, "createdBy" TEXT, "createdAt" TIMESTAMP NOT NULL DEFAULT now())`);
+  await prisma.$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "AssetType_name" ON "AssetType" (lower(name))`);
+  // The first three, once: a list that already has types is left as it is.
+  const [{ n }] = await prisma.$queryRawUnsafe(`SELECT count(*)::int AS n FROM "AssetType"`);
+  if (!n) for (const name of DEFAULT_TYPES) await prisma.$executeRawUnsafe(`INSERT INTO "AssetType" (id, name) VALUES ($1, $2) ON CONFLICT DO NOTHING`, newId(), name);
   ready.add(prisma);
 }
 
@@ -135,6 +148,37 @@ async function context(user, pageId, spot = {}, prisma = getPrisma()) {
   };
 }
 
+// ── asset types ──
+
+/** The types to pick from, A to Z. */
+async function types(prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  return prisma.$queryRawUnsafe(`SELECT id, name FROM "AssetType" ORDER BY lower(name)`);
+}
+
+/** A new type; one with the same name (any case) comes back as it is. */
+async function addType(user, name, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const n = clean(String(name ?? '').replace(/\s+/g, ' '), LIMITS.typeName, 'type');
+  if (!n) throw new AssetRequestError(400, 'Give the type a name');
+  const [had] = await prisma.$queryRawUnsafe(`SELECT id, name FROM "AssetType" WHERE lower(name) = lower($1)`, n);
+  if (had) return had;
+  const [{ c }] = await prisma.$queryRawUnsafe(`SELECT count(*)::int AS c FROM "AssetType"`);
+  if (c >= LIMITS.types) throw new AssetRequestError(400, `There can be ${LIMITS.types} types at most`);
+  const id = newId();
+  await prisma.$executeRawUnsafe(`INSERT INTO "AssetType" (id, name, "createdBy") VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, id, n, user?.name || null);
+  const [made] = await prisma.$queryRawUnsafe(`SELECT id, name FROM "AssetType" WHERE lower(name) = lower($1)`, n);
+  return made;
+}
+
+// A type as sent: its name as the list has it, or null for none. One not on the list is refused.
+async function typeNamed(name, prisma) {
+  if (name == null || name === '') return null;
+  const [t] = await prisma.$queryRawUnsafe(`SELECT name FROM "AssetType" WHERE lower(name) = lower($1)`, String(name).trim());
+  if (!t) throw new AssetRequestError(400, 'That asset type is not on the list any more');
+  return t.name;
+}
+
 // ── sending one ──
 
 const clean = (v, max, what) => {
@@ -168,6 +212,7 @@ async function create(user, body = {}, prisma = getPrisma(), store = require('./
   if (noImage && details.length < LIMITS.least) throw new AssetRequestError(400, `Without a picture, describe it in detail (at least ${LIMITS.least} characters)`);
 
   const a = await lookAround(user, body.pageId, { block: body.blockId, at: body.at }, prisma);
+  const assetType = await typeNamed(body.assetType, prisma);
   let card = null;
   if (body.cardRef) {
     const ref = String(body.cardRef).toUpperCase();
@@ -202,11 +247,37 @@ async function create(user, body = {}, prisma = getPrisma(), store = require('./
     pages: a.pages.map(p => ({ id: p.id, title: p.title, icon: p.icon, props: p.props })),
     card: card && { ref: card.ref, name: card.name, kind: card.kind, rarity: card.rarity || null, element: card.element || null, category: card.category || null },
   };
-  await prisma.$executeRawUnsafe(`INSERT INTO "AssetRequest" (id, title, details, "noImage", links, context, "spaceId", "pageId", "blockId", "updateId", "cardRef", "userId", "userName")
-    VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10, $11, $12, $13)`, id, title, details, noImage, JSON.stringify(links), JSON.stringify(where),
+  await prisma.$executeRawUnsafe(`INSERT INTO "AssetRequest" (id, title, details, "noImage", links, context, "spaceId", "pageId", "blockId", "updateId", "cardRef", "userId", "userName", "assetType")
+    VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14)`, id, title, details, noImage, JSON.stringify(links), JSON.stringify(where),
   a.space.id, a.pages.at(-1).id, body.blockId ? String(body.blockId).slice(0, 80) : null, update?.id || null, card?.ref || null,
-  user?.id ? String(user.id) : null, user?.name || user?.email || null);
+  user?.id ? String(user.id) : null, user?.name || user?.email || null, assetType);
   return brief(await find(id, prisma));
+}
+
+/**
+ * Fixing one that was sent: { title, details, assetType }, any of them. Only whoever sent it (or a
+ * site admin), and only while it's waiting: once it's taken on, its words are already on a task.
+ */
+async function edit(user, id, body = {}, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  const r = await find(id, prisma);
+  const sender = !!r.userId && String(r.userId) === String(user?.id);
+  if (!sender && !hasRole(user, ['admin'])) {
+    throw new AssetRequestError(403, 'Only whoever sent it can change it');
+  }
+  if (r.status !== 'new') {
+    throw new AssetRequestError(409, `${r.handledBy || 'Someone'} already ${r.status === 'declined' ? 'turned this down' : 'took this on'}, so it can't be changed. Ask on the Assets board.`);
+  }
+  const title = body.title === undefined ? r.title : clean(String(body.title).replace(/\s+/g, ' '), LIMITS.title, 'name');
+  const details = body.details === undefined ? r.details : clean(body.details, LIMITS.details, 'details');
+  if (!title) throw new AssetRequestError(400, 'Say what is needed');
+  if (r.noImage && details.length < LIMITS.least) throw new AssetRequestError(400, `Without a picture, describe it in detail (at least ${LIMITS.least} characters)`);
+  const assetType = body.assetType === undefined ? r.assetType : await typeNamed(body.assetType, prisma);
+  // Only while it's still waiting, so it can't change under someone taking it on.
+  const rows = await prisma.$queryRawUnsafe(`UPDATE "AssetRequest" SET title = $2, details = $3, "assetType" = $4, "editedAt" = now()
+    WHERE id = $1 AND status = 'new' RETURNING *`, r.id, title, details, assetType);
+  if (!rows.length) throw new AssetRequestError(409, 'It was just taken on or turned down, so it can\'t be changed now.');
+  return mineOf(rows[0], user);
 }
 
 // ── reading them ──
@@ -221,13 +292,20 @@ async function find(id, prisma) {
 const brief = r => ({
   id: r.id, title: r.title, pageId: r.pageId, status: r.status, reply: r.reply || null, resultRef: r.resultRef || null,
   by: r.userName || 'Someone', handledBy: r.handledBy || null, handledAt: r.handledAt || null, createdAt: r.createdAt,
+  assetType: r.assetType || null, editedAt: r.editedAt || null,
+});
+
+// For the page it came from: what's needed to change it, and whether this person may.
+const mineOf = (r, user) => ({
+  ...brief(r), details: r.details, noImage: r.noImage,
+  canEdit: r.status === 'new' && (String(r.userId || '') === String(user?.id || '-') || hasRole(user, ['admin'])),
 });
 
 /** A page's own requests and where they stand, for the people planning it. */
 async function ofPage(user, pageId, prisma = getPrisma()) {
   await ensureSchema(prisma);
   await P.trail(user, pageId, 'viewer', prisma);
-  return (await prisma.$queryRawUnsafe(`SELECT * FROM "AssetRequest" WHERE "pageId" = $1 ORDER BY "createdAt" DESC LIMIT 50`, String(pageId))).map(brief);
+  return (await prisma.$queryRawUnsafe(`SELECT * FROM "AssetRequest" WHERE "pageId" = $1 ORDER BY "createdAt" DESC LIMIT 50`, String(pageId))).map(r => mineOf(r, user));
 }
 
 async function openCount(prisma = getPrisma()) {
@@ -271,6 +349,7 @@ function noteOf(r) {
   const base = (process.env.DASHBOARD_URL || 'https://aedevtrack.netlify.app').replace(/\/+$/, '');
   return [
     `Asset request from ${r.userName || 'Planning'}: ${r.title}`,
+    r.assetType && `Type: ${r.assetType}`,
     r.details,
     `From: ${[c.space?.name, ...(c.pages || []).map(p => p.title || 'Untitled'), ...(c.section || [])].filter(Boolean).join(' › ')}`,
     `${base}/planning/p/${encodeURIComponent(r.pageId)}`,
@@ -317,4 +396,4 @@ async function reopen(id, prisma = getPrisma()) {
   return brief(await find(id, prisma));
 }
 
-module.exports = { LIMITS, AssetRequestError, ensureSchema, sectionOf, updateNamed, context, create, ofPage, openCount, list, accept, decline, reopen };
+module.exports = { LIMITS, DEFAULT_TYPES, AssetRequestError, ensureSchema, sectionOf, updateNamed, context, types, addType, create, edit, ofPage, openCount, list, accept, decline, reopen };
