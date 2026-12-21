@@ -35,7 +35,9 @@
 //   POST   /pages/:id/share                turn the public link on (its editors); DELETE turns it off
 //   GET    /pages/:id/asset-context?block=&at= what an asset asked for here would be for: its trail, card and update
 //   GET    /pages/:id/asset-requests       the assets asked for from this page, and where they stand
-//   POST   /asset-requests                 ask for one { pageId, blockId, at, title, details, images, noImage, updateId, cardRef }
+//   POST   /asset-requests                 ask for one { pageId, blockId, at, title, details, images, noImage, updateId, cardRef, assetType }
+//   PATCH  /asset-requests/:id             whoever sent it, while it waits: { title, details, assetType }
+//   GET    /asset-types                    the asset types to pick from; POST { name } adds one
 //
 // The calendar (calendar.js): events belong to a teamspace and follow its members.
 //   GET    /calendar?from=&to=             what is on between two dates: events each time they happen, and database dates
@@ -181,6 +183,13 @@ function planningRouter({ guard = [auth, requirePageAccess('planning', { roles: 
 
   router.get('/pages/:id/asset-context', wrap(async (req, res) => res.json(await R.context(req.user, req.params.id, { block: String(req.query.block || ''), at: String(req.query.at || '') }, db()))));
   router.get('/pages/:id/asset-requests', wrap(async (req, res) => res.json(await R.ofPage(req.user, req.params.id, db()))));
+  router.get('/asset-types', wrap(async (req, res) => res.json(await R.types(db()))));
+  router.post('/asset-types', wrap(async (req, res) => res.status(201).json(await R.addType(req.user, req.body?.name, db()))));
+  router.patch('/asset-requests/:id', wrap(async (req, res) => {
+    const out = await R.edit(req.user, req.params.id, req.body || {}, db());
+    try { require('../events').broadcast('asset-request.changed', { id: out.id, pageId: out.pageId, status: out.status }); } catch { /* nobody listening */ }
+    res.json(out);
+  }));
   router.post('/asset-requests', wrap(async (req, res) => {
     const out = await R.create(req.user, req.body || {}, db());
     try { require('../events').broadcast('asset-request.changed', { id: out.id, pageId: out.pageId, status: out.status }); } catch { /* nobody listening */ }
