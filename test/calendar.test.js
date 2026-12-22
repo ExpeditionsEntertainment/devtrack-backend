@@ -193,11 +193,11 @@ test('the calendar routes', async () => {
   try {
     const space = (await call('POST', '/spaces', { name: 'Updates' })).body;
     const page = (await call('POST', `/spaces/${space.id}/pages`, { title: 'Plan' })).body;
-    const made = await call('POST', '/calendar/events', { spaceId: space.id, title: 'Playtest', kind: 'playtest', allDay: true, start: '2026-12-21', tz: 'UTC', links: [{ kind: 'page', id: page.id }] });
+    const made = await call('POST', '/calendar/events', { spaceId: space.id, title: 'Playtest', kind: 'playtest', allDay: true, start: '2099-12-21', tz: 'UTC', links: [{ kind: 'page', id: page.id }] });
     assert.equal(made.status, 201);
-    assert.equal((await call('GET', '/calendar?from=2026-12-01&to=2026-12-31')).body.events[0].title, 'Playtest');
-    assert.equal((await call('GET', '/calendar?from=2026-12-31&to=2026-12-01')).status, 400);
-    assert.deepEqual((await call('GET', `/calendar/lookup?ids=${made.body.id}`)).body.map(e => e.next.on), ['2026-12-21']);
+    assert.equal((await call('GET', '/calendar?from=2099-12-01&to=2099-12-31')).body.events[0].title, 'Playtest');
+    assert.equal((await call('GET', '/calendar?from=2099-12-31&to=2099-12-01')).status, 400);
+    assert.deepEqual((await call('GET', `/calendar/lookup?ids=${made.body.id}`)).body.map(e => e.next.on), ['2099-12-21']);
     assert.deepEqual((await call('GET', `/pages/${page.id}/events`)).body.map(e => e.title), ['Playtest']);
     assert.deepEqual((await call('GET', '/search?q=play')).body.events.map(e => e.title), ['Playtest']);
     assert.equal((await call('PATCH', `/calendar/events/${made.body.id}`, { title: 'Big playtest' })).body.title, 'Big playtest');
