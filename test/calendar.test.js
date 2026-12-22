@@ -179,6 +179,9 @@ test('the feed for other calendar apps', async () => {
 });
 
 test('the calendar routes', async () => {
+  // Counted from today: "the next time it happens" is only looked for from today on.
+  const inDays = n => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
+  const [from, on, to] = [inDays(20), inDays(30), inDays(40)];
   const db = await createDb();
   let as = mia;
   const app = express();
@@ -193,11 +196,11 @@ test('the calendar routes', async () => {
   try {
     const space = (await call('POST', '/spaces', { name: 'Updates' })).body;
     const page = (await call('POST', `/spaces/${space.id}/pages`, { title: 'Plan' })).body;
-    const made = await call('POST', '/calendar/events', { spaceId: space.id, title: 'Playtest', kind: 'playtest', allDay: true, start: '2099-12-21', tz: 'UTC', links: [{ kind: 'page', id: page.id }] });
+    const made = await call('POST', '/calendar/events', { spaceId: space.id, title: 'Playtest', kind: 'playtest', allDay: true, start: on, tz: 'UTC', links: [{ kind: 'page', id: page.id }] });
     assert.equal(made.status, 201);
-    assert.equal((await call('GET', '/calendar?from=2099-12-01&to=2099-12-31')).body.events[0].title, 'Playtest');
-    assert.equal((await call('GET', '/calendar?from=2099-12-31&to=2099-12-01')).status, 400);
-    assert.deepEqual((await call('GET', `/calendar/lookup?ids=${made.body.id}`)).body.map(e => e.next.on), ['2099-12-21']);
+    assert.equal((await call('GET', `/calendar?from=${from}&to=${to}`)).body.events[0].title, 'Playtest');
+    assert.equal((await call('GET', `/calendar?from=${to}&to=${from}`)).status, 400);
+    assert.deepEqual((await call('GET', `/calendar/lookup?ids=${made.body.id}`)).body.map(e => e.next.on), [on]);
     assert.deepEqual((await call('GET', `/pages/${page.id}/events`)).body.map(e => e.title), ['Playtest']);
     assert.deepEqual((await call('GET', '/search?q=play')).body.events.map(e => e.title), ['Playtest']);
     assert.equal((await call('PATCH', `/calendar/events/${made.body.id}`, { title: 'Big playtest' })).body.title, 'Big playtest');
