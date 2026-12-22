@@ -17,6 +17,8 @@ const ACTION_LABELS = {
   buglevel: 'Bug level set',
   category: 'Category set',
   devnotes: 'Dev notes updated',
+  testernotes: 'Tester notes updated',
+  qanotes: 'QA review notes',
   flagged: 'Flagged as ready to publish',
   unflagged: 'Unflagged',
   archived: 'Archived',
