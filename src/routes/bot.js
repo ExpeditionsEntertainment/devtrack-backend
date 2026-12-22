@@ -501,7 +501,9 @@ router.post('/qa-check-by-thread/:threadId/switch', botAuth, async (req, res) =>
       reportId: rows[0].id, action: discordUserId ? 'tester_qa_switched' : 'tester_qa_released',
       detail: discordUserId ? (result.check.takenBy || null) : null, actorName: `${actorName || 'Staff'} (/qaswitch)`, actorId: '',
     });
-    res.json({ ...result, takeMinutes: testerPay.TAKE_MINUTES });
+    // Its QA Requests post, if this makes one, carries the tester notes.
+    const [{ testerNotes }] = await prisma.$queryRawUnsafe(`SELECT "testerNotes" FROM "Report" WHERE id = $1`, rows[0].id);
+    res.json({ ...result, check: { ...result.check, testerNotes }, takeMinutes: testerPay.TAKE_MINUTES });
   } catch (err) {
     if (err instanceof testerPay.PayError) return res.status(err.status).json({ error: err.message });
     console.error('[QA check switch]', err.message);

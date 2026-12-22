@@ -487,6 +487,7 @@ test('the report query carries the latest tester check, and an answer moves the 
   await testerQa.applyAnswer(prisma, ask.check.id, { discordUserId: 'u-ana', verdict: 'not_fixed', note: 'still broken', videoUrl: 'https://x/shot.png' });
   let fresh = await testerQa.fetchReport(prisma, r.id);
   assert.deepEqual([fresh.status, fresh.testerCheck.status, fresh.testerCheck.note], ['in_progress', 'not_fixed', 'still broken']);
+  assert.deepEqual([fresh.qaNotes, fresh.qaNotesResult, fresh.devNotes], ['still broken', 'failed', null]);
 
   // Fixed leaves it in review for staff by default, and resolves it when that rule is on.
   await prisma.$executeRawUnsafe(`UPDATE "Report" SET status = 'reviewing' WHERE id = $1`, r.id);

@@ -111,6 +111,7 @@ async function ensureTables(prisma) {
   // The summary reads these; they are added elsewhere only when credit is first used.
   await prisma.$executeRawUnsafe(`ALTER TABLE "Report" ADD COLUMN IF NOT EXISTS "creditedDiscordUserId" TEXT`);
   await prisma.$executeRawUnsafe(`ALTER TABLE "Report" ADD COLUMN IF NOT EXISTS "creditedDiscordUser" TEXT`);
+  await require('./report-notes').ensureColumns(prisma);
   ready.add(prisma);
 }
 
@@ -705,7 +706,7 @@ async function dueForEscalation(prisma) {
   if (!minutes) return { minutes, checks: [] };
   await require('./report-tickets').ensureTables(prisma);
   const checks = await prisma.$queryRawUnsafe(`
-    SELECT ${CHECK_FIELDS}, r.title, r."bugLevel"::text AS "bugLevel"
+    SELECT ${CHECK_FIELDS}, r.title, r."bugLevel"::text AS "bugLevel", r."testerNotes"
     FROM "ReportQaCheck" c JOIN "Report" r ON r.id = c."reportId"
     WHERE c.status = 'pending' AND c."messageId" IS NOT NULL
       AND (c."escalatedAt" IS NULL
@@ -915,5 +916,5 @@ module.exports = {
   listPeriods, getPeriod, createPeriod, updatePeriod, deletePeriod, markPaid, reopenPeriod, revenuePlan, robuxPerUnit,
   summarize, periodSummary, previewPrices, MAX_PREVIEW_PERIODS, testerStats,
   getCheck, pendingCheck, listChecks, onStatusChange, respond, answerRefusal, cancelUnreachable,
-  TAKE_MINUTES, MAX_ESCALATE_MINUTES, dueForEscalation, markEscalated, take, heldCheck, releaseClaims, switchHolder,
+  TAKE_MINUTES, MAX_ESCALATE_MINUTES, dueForEscalation, markEscalated, take, heldCheck, heldBy, releaseClaims, switchHolder,
 };

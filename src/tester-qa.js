@@ -8,6 +8,7 @@ const notifier = require('./discord-notifier');
 const { log } = require('./history-logger');
 const { broadcast } = require('./events');
 const tickets = require('./report-tickets');
+const { saveQaNotes } = require('./report-notes');
 
 // The newest check on a report, as a column for the report queries.
 const TESTER_CHECK_COLUMN = `(
@@ -105,6 +106,7 @@ async function applyAnswer(prisma, checkId, { discordUserId, discordUserName, ve
         WHERE id = $1 AND status::text = 'reviewing'`, check.reportId);
       if (moved) {
         autoResolved = true;
+        await saveQaNotes(prisma, check.reportId, { text: null, result: 'passed' });
         await log({ reportId: check.reportId, action: 'resolved', detail: 'Resolved by the tester confirming the fix', actorName, actorId: '' });
       }
     }
@@ -112,7 +114,10 @@ async function applyAnswer(prisma, checkId, { discordUserId, discordUserName, ve
     const sentBack = await prisma.$executeRawUnsafe(`
       UPDATE "Report" SET status = 'in_progress'::"Status", "updatedAt" = NOW()
       WHERE id = $1 AND status::text = 'reviewing'`, check.reportId);
-    if (sentBack) await markQaFail(prisma, check.reportId, 'reviewing', 'in_progress', actorName);
+    if (sentBack) {
+      await markQaFail(prisma, check.reportId, 'reviewing', 'in_progress', actorName);
+      await saveQaNotes(prisma, check.reportId, { text: check.note, result: 'failed', by: actorName });
+    }
     await log({ reportId: check.reportId, action: 'tester_not_fixed', detail: [check.note, check.videoUrl].filter(Boolean).join(' · ') || null, actorName, actorId: '' });
   }
 

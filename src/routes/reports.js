@@ -13,6 +13,7 @@ const testerQa = require('../tester-qa');
 const testerPay = require('../tester-pay');
 const reportTickets = require('../report-tickets');
 const r2 = require('../bucket');
+const reportNotes = require('../report-notes');
 const devTags = require('../dev-tags');
 
 const prisma = new PrismaClient();
@@ -204,6 +205,7 @@ async function fetchReports(whereClauses = [], values = [], extra = '') {
   await testerPay.ensureTables(prisma);
   await reportTickets.ensureTables(prisma);
   await devTags.ensureColumn(prisma);
+  await reportNotes.ensureColumns(prisma);
   const where = whereClauses.length ? 'WHERE ' + whereClauses.join(' AND ') : '';
   const sql = `
     SELECT r.*, ${testerQa.TESTER_CHECK_COLUMN}, ${testerQa.TEAM_COLUMN}, ${reportTickets.TICKET_COLUMN},
@@ -273,10 +275,11 @@ function sendPatchFixForReport(report) {
     category:     report.category,
     assigneeName: Array.isArray(report.assignees) ? report.assignees[0]?.name || null : null,
     summary:      report.devNotes || report.description || 'No summary provided.',
+    testerNotes:  report.testerNotes,
   }).catch(err => console.error('[PatchFix]', err.message));
 }
 
-function devNotesHistoryDetail(previous, next) {
+function notesHistoryDetail(previous, next) {
   const oldText = String(previous || '').trim();
   const newText = String(next || '').trim();
   if (oldText === newText) return null;
@@ -525,7 +528,7 @@ router.post('/', auth, upload.array('attachments', 10), async (req, res) => {
 router.patch('/:id', auth, async (req, res) => {
   if (!authorizeReportPatch(req, res)) return;
 
-  const { status, priority, bugLevel, category, assigneeIds, tags, devNotes, queued, expectedUpdatedAt, target, pingTesters } = req.body;
+  const { status, priority, bugLevel, category, assigneeIds, tags, queued, expectedUpdatedAt, target, pingTesters } = req.body;
   const id = req.params.id;
 
   try {
@@ -541,6 +544,11 @@ router.patch('/:id', auth, async (req, res) => {
     }
     const stale = assertFreshReport(existingReport, expectedUpdatedAt);
     if (stale) return res.status(stale.status).json({ ...stale.body, report: existingReport });
+
+    // Dev notes, tester notes and what a tester writes on a QA fail are three separate texts.
+    const isDev = hasRole(req.user, ['admin', 'engineer']);
+    const { error: notesError, devNotes, testerNotes, qaNotes } = reportNotes.sortNotes({ isDev, existing: existingReport, body: req.body });
+    if (notesError) return res.status(403).json({ error: notesError });
 
     // Giving a report still in the queue a working status (open, in progress...) accepts it, the same
     // as Accept: it leaves the queue, counts as accepted for payouts and its post is tagged. A bug or
@@ -567,6 +575,7 @@ router.patch('/:id', auth, async (req, res) => {
     if (bugLevel    !== undefined) { setClauses.push(`"bugLevel" = $${idx++}::"BugLevel"`);  values.push(bugLevel === '' ? null : bugLevel); }
     if (category    !== undefined) { setClauses.push(`category = $${idx++}`);                values.push(category === '' ? null : category); }
     if (devNotes    !== undefined) { setClauses.push(`"devNotes" = $${idx++}`);               values.push(devNotes); }
+    if (testerNotes !== undefined) { setClauses.push(`"testerNotes" = $${idx++}`);            values.push(testerNotes); }
     if (queued      !== undefined && status !== 'declined') { setClauses.push(`queued = $${idx++}`); values.push(queued); }
     if (req.body.publishStatus !== undefined) { setClauses.push(`"publishStatus" = $${idx++}`); values.push(req.body.publishStatus); }
     if (req.body.notifyOwner   !== undefined) { setClauses.push(`"notifyOwner" = $${idx++}`);   values.push(req.body.notifyOwner); }
@@ -580,6 +589,8 @@ router.patch('/:id', auth, async (req, res) => {
     values.push(id);
     const sql = `UPDATE "Report" SET ${setClauses.join(', ')} WHERE id = $${idx}`;
     await prisma.$executeRawUnsafe(sql, ...values);
+
+    if (qaNotes !== undefined) await reportNotes.saveQaNotes(prisma, id, { text: qaNotes, result: 'failed', by: req.user.name });
 
     // Handle assignees separately (Prisma relation, no enum involved)
     if (assigneeIds !== undefined) {
@@ -634,11 +645,16 @@ router.patch('/:id', auth, async (req, res) => {
       await log({ reportId: id, action: 'assigned', detail: assigneeNames, actorName: req.user.name, actorId: req.user.id });
     }
     if (devNotes !== undefined) {
-      const detail = devNotesHistoryDetail(existingReport.devNotes, devNotes);
+      const detail = notesHistoryDetail(existingReport.devNotes, devNotes);
       if (detail) {
         await log({ reportId: id, action: 'devnotes', detail, actorName: req.user.name, actorId: req.user.id });
       }
     }
+    if (testerNotes !== undefined) {
+      const detail = notesHistoryDetail(existingReport.testerNotes, testerNotes);
+      if (detail) await log({ reportId: id, action: 'testernotes', detail, actorName: req.user.name, actorId: req.user.id });
+    }
+    if (qaNotes) await log({ reportId: id, action: 'qanotes', detail: qaNotes, actorName: req.user.name, actorId: req.user.id });
     if (priority !== undefined && priority !== existingReport.priority) {
       await log({ reportId: id, action: 'priority', detail: priority, actorName: req.user.name, actorId: req.user.id });
     }
@@ -661,7 +677,13 @@ router.patch('/:id', auth, async (req, res) => {
         discordUserId: report.discordUserId,
         assigneeName,
         notifyOwner:   report.notifyOwner,
+        testerNotes:   report.testerNotes,
       });
+    }
+    // Going to QA review already posts them, just above; a finished report has nobody left to tell.
+    const movedToQa = report.status === 'reviewing' && existingReport.status !== 'reviewing';
+    if (testerNotes && !movedToQa && !['resolved', 'declined'].includes(report.status)) {
+      reportNotes.tellTesters(prisma, report, req.user.name).catch(err => console.error('[PATCH] Tester notes not posted:', err.message));
     }
 
     broadcastReport('report.updated', report, req.user);
@@ -791,7 +813,8 @@ router.delete('/:id', auth, requireRole('admin', 'qa', 'engineer'), async (req, 
 router.post('/publish-all', auth, requireRole('admin', 'engineer'), async (req, res) => {
   const { target, pingTesters } = req.body || {};
   try {
-    const flagged = await prisma.$queryRaw`SELECT id, "discordThreadId", "discordUserId", "notifyOwner", "devNotes", "bugLevel", type FROM "Report" WHERE status = 'in_progress' AND "publishStatus" = 'flagged'`;
+    await reportNotes.ensureColumns(prisma);
+    const flagged = await prisma.$queryRaw`SELECT id, "discordThreadId", "discordUserId", "notifyOwner", "devNotes", "testerNotes", "bugLevel", type FROM "Report" WHERE status = 'in_progress' AND "publishStatus" = 'flagged'`;
     if (!flagged.length) return res.json({ success: true, count: 0 });
 
     await prisma.$executeRaw`UPDATE "Report" SET status = 'reviewing', "publishStatus" = 'unpublished' WHERE status = 'in_progress' AND "publishStatus" = 'flagged'`;
@@ -804,6 +827,7 @@ router.post('/publish-all', auth, requireRole('admin', 'engineer'), async (req, 
         action:        'reviewing',
         bugLevel:      r.bugLevel,
         devNotes:      r.devNotes,
+        testerNotes:   r.testerNotes,
         discordUserId: r.discordUserId,
         notifyOwner:   r.notifyOwner,
       });
@@ -853,7 +877,7 @@ router.post('/:id/publish-resolved', auth, requireRole('admin', 'qa', 'reviewer'
       console.error('[publish-resolved] Proof upload failed:', err.message);
       return res.status(502).json({ error: 'Could not upload the proof. Try again.' });
     }
-    if (notes) await prisma.$executeRaw`UPDATE "Report" SET "devNotes" = ${notes} WHERE id = ${req.params.id}`;
+    await reportNotes.saveQaNotes(prisma, req.params.id, { text: notes, result: 'passed', by: req.user.name });
     await prisma.$executeRaw`UPDATE "Report" SET status = 'resolved', "publishStatus" = 'published' WHERE id = ${req.params.id}`;
     let [report] = await fetchReports(['r.id = $1'], [req.params.id]);
     if (await testerQa.afterStatusChange(prisma, report, before.status, req.user.name)) {

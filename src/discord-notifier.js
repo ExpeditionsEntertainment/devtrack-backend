@@ -95,7 +95,7 @@ function startOutbox() {
   setInterval(drainOutbox, OUTBOX_POLL_MS);
 }
 
-async function notify({ threadId, reportType, action, bugLevel, devNotes, discordUserId, assigneeName, notifyOwner, verifiedBy, proof }) {
+async function notify({ threadId, reportType, action, bugLevel, devNotes, discordUserId, assigneeName, notifyOwner, verifiedBy, proof, testerNotes: forTesters }) {
   if (!threadId) {
     console.log('[Notifier] No threadId — skipping Discord notification');
     return;
@@ -114,6 +114,7 @@ async function notify({ threadId, reportType, action, bugLevel, devNotes, discor
       notifyOwner: !!notifyOwner,
       verifiedBy,
       proof,
+      testerNotes: forTesters,
     });
     if (sent) console.log(`[Notifier] Discord notified: ${action} on thread ${threadId}`);
   } catch (err) {
@@ -181,6 +182,15 @@ async function qaCheck(payload) {
   }
 }
 
+// Tester notes a developer changed, posted in the report's thread. Kept in the outbox if the bot is away.
+async function testerNotes(payload) {
+  try {
+    await deliver('/tester-notes', payload, { timeout: 20000 });
+  } catch (err) {
+    console.error('[Notifier] Failed to post tester notes:', err.message);
+  }
+}
+
 async function qaCheckUpdate(payload) {
   try {
     await deliver('/qa-check-update', payload);
@@ -209,4 +219,4 @@ function calendarReminder(payload) {
   return deliver('/calendar-reminder', payload, { timeout: 20000 });
 }
 
-module.exports = { calendarReminder, boardDigest, boardPing, postRbxm, startOutbox, drainOutbox, notify, alert, patchFixNotice, notifyTesters, notifyReportPauseState, qaCheck, qaCheckUpdate };
+module.exports = { calendarReminder, boardDigest, boardPing, postRbxm, startOutbox, drainOutbox, notify, alert, patchFixNotice, notifyTesters, notifyReportPauseState, qaCheck, qaCheckUpdate, testerNotes };

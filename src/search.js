@@ -280,12 +280,13 @@ const SOURCES = [
 ];
 
 async function reports(db, m, only) {
+  await require('./report-notes').ensureColumns(db);
   const args = [];
-  const rows = await db.$queryRawUnsafe(`SELECT r.id, r.title, r.description, r."devNotes", r.status::text AS status, r.queued, r.type::text AS type, r."discordUser", r."createdAt"
-    FROM "Report" r WHERE ${only} AND ${has(['r.title', 'r.description', 'r."devNotes"', 'r."discordUser"'], m, args)} ORDER BY r."createdAt" DESC LIMIT ${LIMITS.perSource}`, ...args);
+  const rows = await db.$queryRawUnsafe(`SELECT r.id, r.title, r.description, r."devNotes", r."testerNotes", r."qaNotes", r.status::text AS status, r.queued, r.type::text AS type, r."discordUser", r."createdAt"
+    FROM "Report" r WHERE ${only} AND ${has(['r.title', 'r.description', 'r."devNotes"', 'r."testerNotes"', 'r."qaNotes"', 'r."discordUser"'], m, args)} ORDER BY r."createdAt" DESC LIMIT ${LIMITS.perSource}`, ...args);
   return rows.map(r => ({
     id: r.id, title: r.title, by: r.discordUser, at: r.createdAt, where: `${say(r.type)} · ${r.queued ? 'Queued' : say(r.status)}`, path: `/report/${enc(r.id)}`,
-    fields: [{ text: r.title, title: true }, { text: r.description }, { text: r.devNotes, where: 'Dev notes' }, { text: r.discordUser ? `Filed by ${r.discordUser}` : '', near: r.discordUser }],
+    fields: [{ text: r.title, title: true }, { text: r.description }, { text: r.devNotes, where: 'Dev notes' }, { text: r.testerNotes, where: 'Tester notes' }, { text: r.qaNotes, where: 'QA review' }, { text: r.discordUser ? `Filed by ${r.discordUser}` : '', near: r.discordUser }],
   }));
 }
 async function messages(db, m, only) {
