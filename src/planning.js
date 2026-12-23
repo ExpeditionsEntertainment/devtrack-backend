@@ -590,13 +590,21 @@ async function duplicatePage(user, id, prisma = getPrisma()) {
 }
 
 /** Moved under another page of the same teamspace (or to the top), placed by sort. */
-async function movePage(user, id, { parentId = null, sort } = {}, prisma = getPrisma()) {
+/**
+ * Somewhere else in the tree: under parentId (or at the top), at sort. With spaceId, into another
+ * teamspace, taking every page under it along (its sub-pages, a database's rows, and the ones in
+ * the trash too, so they come back to the same place). Needs edit rights in both teamspaces.
+ */
+async function movePage(user, id, { parentId = null, sort, spaceId } = {}, prisma = getPrisma()) {
   await ensureSchema(prisma);
   const r = await pageRow(id, prisma);
   await need(user, r.spaceId, 'editor', prisma);
+  const to = spaceId ? String(spaceId) : r.spaceId;
+  const across = to !== r.spaceId;
+  if (across) await need(user, to, 'editor', prisma);
   if (parentId) {
     const parent = await pageRow(parentId, prisma);
-    if (parent.spaceId !== r.spaceId) throw new PlanError(400, 'Pages move within their teamspace');
+    if (parent.spaceId !== to) throw new PlanError(400, across ? 'That page is not in the teamspace it is moving to' : 'Pages move within their teamspace');
     if (parent.kind === 'database' && r.kind === 'database') throw new PlanError(400, 'A database can\'t be a row of another database');
     for (let cur = parent; cur; cur = cur.parentId ? (await prisma.$queryRawUnsafe(`SELECT id, "parentId" FROM "PlanPage" WHERE id = $1`, cur.parentId))[0] : null) {
       if (cur.id === r.id) throw new PlanError(400, 'A page can\'t go inside itself');
@@ -604,11 +612,16 @@ async function movePage(user, id, { parentId = null, sort } = {}, prisma = getPr
   }
   let s = Number(sort);
   if (!Number.isFinite(s)) {
-    const [{ next }] = await prisma.$queryRawUnsafe(`SELECT COALESCE(max(sort), 0) + 1 AS next FROM "PlanPage" WHERE "spaceId" = $1 AND "parentId" IS NOT DISTINCT FROM $2`, r.spaceId, parentId);
+    const [{ next }] = await prisma.$queryRawUnsafe(`SELECT COALESCE(max(sort), 0) + 1 AS next FROM "PlanPage" WHERE "spaceId" = $1 AND "parentId" IS NOT DISTINCT FROM $2`, to, parentId);
     s = Number(next);
   }
+  if (across) {
+    const ids = await subtree(id, prisma);
+    await prisma.$executeRawUnsafe(`UPDATE "PlanPage" SET "spaceId" = $1 WHERE id = ANY($2::text[])`, to, ids);
+  }
   await prisma.$executeRawUnsafe(`UPDATE "PlanPage" SET "parentId" = $1, sort = $2, "updatedAt" = now() WHERE id = $3`, parentId, s, id);
-  return pageView(await pageRow(id, prisma));
+  const out = pageView(await pageRow(id, prisma));
+  return across ? { ...out, fromSpaceId: r.spaceId, fromParentId: r.parentId || null } : out;
 }
 
 async function subtree(id, prisma) {
