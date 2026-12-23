@@ -17,7 +17,7 @@
 //   GET    /pages/:id                      one page with its body, path and backlinks
 //   PATCH  /pages/:id                      { title, icon, cover, coverPos, doc, baseVersion }: 409 if someone saved first
 //   POST   /pages/:id/duplicate            a copy right after it, values and body included
-//   POST   /pages/:id/move                 { parentId, sort }
+//   POST   /pages/:id/move                 { parentId, sort, spaceId } (spaceId: into another teamspace, with what is under it)
 //   DELETE /pages/:id                      to the trash, with the pages under it
 //   POST   /pages/:id/restore              back from the trash
 //   GET    /pages/:id/versions             its earlier versions, and who left it as it is now
@@ -136,7 +136,9 @@ function planningRouter({ guard = [auth, requirePageAccess('planning', { roles: 
     res.status(201).json(page);
   }));
   router.post('/pages/:id/move', wrap(async (req, res) => {
-    const page = await P.movePage(req.user, req.params.id, req.body || {}, db());
+    const { fromSpaceId, fromParentId, ...page } = await P.movePage(req.user, req.params.id, req.body || {}, db());
+    // Into another teamspace: the one it left hears too, so its tree drops the page.
+    if (fromSpaceId) announce(req, fromSpaceId, page.id, 'moved', page.version, fromParentId);
     announce(req, page.spaceId, page.id, 'moved', page.version, page.parentId);
     res.json(page);
   }));
