@@ -55,10 +55,11 @@ function whiteboardRouter({ guard = [auth, requirePageAccess('whiteboard', { rol
 
   router.get('/', wrap(async (req, res) => res.json(await W.list(db()))));
   router.post('/', wrap(async (req, res) => {
-    const board = await W.create(req.body?.name, who(req), db(), req.body?.projectId);
+    const board = await W.create(req.body?.name, who(req), db(), req.body?.projectId, req.body?.categories);
     announce(board.id, 'created', req, board.version);
     res.status(201).json(board);
   }));
+  router.get('/categories', wrap(async (req, res) => res.json(await W.categories(db()))));
   router.get('/projects', wrap(async (req, res) => res.json(await W.projects(db()))));
   router.post('/projects', wrap(async (req, res) => {
     const p = await W.createProject(req.body?.name, who(req), db());
@@ -86,7 +87,7 @@ function whiteboardRouter({ guard = [auth, requirePageAccess('whiteboard', { rol
     res.json(out);
   }));
   router.patch('/:id', wrap(async (req, res) => {
-    const board = await W.rename(req.params.id, { name: req.body?.name, projectId: req.body?.projectId }, db());
+    const board = await W.rename(req.params.id, { name: req.body?.name, projectId: req.body?.projectId, categories: req.body?.categories }, db());
     announce(board.id, 'name', req, board.version);
     res.json(board);
   }));

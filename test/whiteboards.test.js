@@ -246,6 +246,27 @@ test('projects group boards; deleting one leaves its boards in none', async () =
   await assert.rejects(W.removeProject(game.id, prisma), { status: 404 });
 });
 
+test('categories: tidied, spelt like the ones already in use, and listed for filtering', async () => {
+  const prisma = await createDb();
+  const a = await W.create('Shop layout', 'Ada', prisma, null, [' UI ', 'Maps', 'ui']);
+  assert.deepEqual(a.categories, ['UI', 'Maps']);
+  const b = await W.create('Old', 'Ada', prisma);
+  assert.deepEqual(b.categories, []);
+  // "maps" is already "Maps" on another board.
+  assert.deepEqual((await W.rename(b.id, { categories: ['maps', 'Units  rework'] }, prisma)).categories, ['Maps', 'Units rework']);
+  assert.equal((await W.rename(b.id, { name: 'Still old' }, prisma)).categories.length, 2, 'renaming keeps them');
+  assert.deepEqual(await W.categories(prisma), ['Maps', 'UI', 'Units rework']);
+  assert.deepEqual((await W.list(prisma)).find(x => x.id === a.id).categories, ['UI', 'Maps']);
+
+  await assert.rejects(W.rename(b.id, { categories: 'UI' }, prisma), { status: 400 });
+  await assert.rejects(W.rename(b.id, { categories: ['x'.repeat(25)] }, prisma), { status: 400 });
+  await assert.rejects(W.rename(b.id, { categories: Array.from({ length: 9 }, (_, i) => `c${i}`) }, prisma), { status: 400 });
+
+  // A deleted board's categories aren't offered.
+  await W.remove(a.id, 'Ada', prisma);
+  assert.deepEqual(await W.categories(prisma), ['Maps', 'Units rework']);
+});
+
 test('cursors: passed on with the name, never stored', async t => {
   const prisma = await createDb();
   const events = require('../src/events');
