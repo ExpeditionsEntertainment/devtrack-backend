@@ -28,9 +28,10 @@
 //   PATCH  /pages/:id/props                some of a row's values { propId: value } (null clears one)
 //   POST   /pages/:id/files                a file for a row's Files & media (raw bytes as application/octet-stream; x-file-name, x-file-type)
 //   GET    /people                         everyone, for picking members
-//   GET    /search?q=                      pages and Assets cards, for the @ menu
+//   GET    /search?q=                      pages, Assets cards and whiteboards, for the @ menu
 //   GET    /cards?refs=ASS-1,ASS-2         the cards a page mentions, as they are now
 //   GET    /cards/:ref/pages               the pages that mention a card
+//   GET    /boards?ids=a,b                 the whiteboards a page mentions, as they are now
 //   GET    /pages/:id/share                its public link, or null
 //   POST   /pages/:id/share                turn the public link on (its editors); DELETE turns it off
 //   GET    /pages/:id/asset-context?block=&at= what an asset asked for here would be for: its trail, card and update
@@ -234,6 +235,10 @@ function planningRouter({ guard = [auth, requirePageAccess('planning', { roles: 
   router.get('/cards', wrap(async (req, res) => {
     const refs = typeof req.query.refs === 'string' && req.query.refs ? req.query.refs.split(',') : [];
     res.json(await P.cards(req.user, refs, db()));
+  }));
+  router.get('/boards', wrap(async (req, res) => {
+    const ids = typeof req.query.ids === 'string' && req.query.ids ? req.query.ids.split(',') : [];
+    res.json(await P.boards(req.user, ids, db()));
   }));
   router.get('/cards/:ref/pages', wrap(async (req, res) => res.json(await P.backlinks(req.user, 'card', req.params.ref, db()))));
   return router;
