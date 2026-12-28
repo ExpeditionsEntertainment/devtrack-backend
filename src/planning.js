@@ -1040,7 +1040,39 @@ async function seesCards(user, prisma) {
   } catch { return false; }
 }
 
-/** For the @ menu: pages from your teamspaces, and Assets cards when you can see the board. */
+/** Whether you can open Whiteboard, as its routes have it: planners, admins, and its box ticked. */
+async function seesBoards(user, prisma) {
+  if (isSiteAdmin(user) || user?.role === 'planner') return true;
+  try {
+    const [u] = await prisma.$queryRawUnsafe(`SELECT "pageAccess" FROM "User" WHERE id = $1`, String(user?.id || ''));
+    return (u?.pageAccess || []).includes('whiteboard');
+  } catch { return false; }
+}
+
+/** Whiteboards by name for the @ menu, the last changed first. "@whiteboard" lists them all, "@whiteboard map" those named map. */
+async function searchBoards(user, words, prisma) {
+  if (!(await seesBoards(user, prisma))) return [];
+  await require('./whiteboards').ensureSchema(prisma);
+  const rest = /^(white)?boards?$/.test(words[0] || '') ? words.slice(1) : null;
+  const args = [];
+  const named = list => list.map(w => { args.push(w); return `position($${args.length} in lower(name)) > 0`; }).join(' AND ') || 'true';
+  const where = rest ? `(${named(words)}) OR (${named(rest)})` : named(words);
+  return prisma.$queryRawUnsafe(`SELECT id, name FROM "Whiteboard" WHERE NOT archived AND (${where}) ORDER BY "updatedAt" DESC LIMIT 8`, ...args);
+}
+
+/**
+ * The whiteboards a page mentions, with their names now. A deleted one is left out; canOpen says
+ * whether you can open Whiteboard at all, so "not here" isn't taken for "deleted" when you can't.
+ */
+async function boards(user, ids, prisma = getPrisma()) {
+  if (!(await seesBoards(user, prisma))) return { canOpen: false, boards: [] };
+  const list = [...new Set((ids || []).map(String))].slice(0, 100);
+  if (!list.length) return { canOpen: true, boards: [] };
+  await require('./whiteboards').ensureSchema(prisma);
+  return { canOpen: true, boards: await prisma.$queryRawUnsafe(`SELECT id, name FROM "Whiteboard" WHERE id = ANY($1::text[]) AND NOT archived`, list) };
+}
+
+/** For the @ menu: pages from your teamspaces, and Assets cards and whiteboards when you can see those. */
 async function search(user, q, prisma = getPrisma()) {
   await ensureSchema(prisma);
   const words = String(q || '').trim().toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6);
@@ -1060,7 +1092,7 @@ async function search(user, q, prisma = getPrisma()) {
       cards = rows.map(r => ({ ref: r.identifier, name: r.name, kind: r.kind, rarity: r.rarity || null }));
     } catch { /* no board yet */ }
   }
-  return { pages: pageRows.map(r => ({ id: r.id, title: r.title, icon: r.icon || null, spaceId: r.spaceId, spaceName: r.spaceName })), cards };
+  return { pages: pageRows.map(r => ({ id: r.id, title: r.title, icon: r.icon || null, spaceId: r.spaceId, spaceName: r.spaceName })), cards, boards: await searchBoards(user, words, prisma) };
 }
 
 /** The cards a page's body mentions, by ref, with their names and status now. */
@@ -1194,5 +1226,5 @@ module.exports = {
   members, setMember, removeMember, people,
   pages, page, createPage, updatePage, duplicatePage, movePage, archivePage, trash, restorePage,
   PROP_TYPES, STATUS_GROUPS, defaultSchema, checkSchema, rows, updateSchema, setProps, uploadFile,
-  backlinks, search, cards, trail, seesCards,
+  backlinks, search, cards, boards, trail, seesCards,
 };

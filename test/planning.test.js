@@ -145,6 +145,32 @@ test('mentions of pages and cards are kept as links, and shown only to people wh
   assert.deepEqual(await P.cards(mia, ['ASS-7'], db), [{ ref: 'ASS-7', name: 'Ember Knight', kind: 'unit', rarity: 'mythic', tasks: 2, done: 1 }]);
 });
 
+test('whiteboards are offered by name, and only to people who can open Whiteboard', async () => {
+  const W = require('../src/whiteboards');
+  const db = await createDb();
+  await db.$executeRawUnsafe(`UPDATE "User" SET "pageAccess" = '{whiteboard}' WHERE id = 'u-mia'`);
+  const map = await W.create('Winter map', 'Owner', db);
+  const shop = await W.create('Shop 100% layout', 'Owner', db);
+  const names = async (user, q) => (await P.search(user, q, db)).boards.map(b => b.name).sort();
+
+  assert.deepEqual(await names(mia, 'winter'), ['Winter map']);
+  assert.deepEqual(await names(mia, '100%'), ['Shop 100% layout']);
+  assert.deepEqual(await names(mia, 'nothing'), []);
+  assert.deepEqual(await names(mia, ''), ['Shop 100% layout', 'Winter map']);
+  assert.deepEqual(await names(mia, 'whiteboard'), ['Shop 100% layout', 'Winter map']);
+  assert.deepEqual(await names(mia, 'whiteboard map'), ['Winter map']);
+  assert.deepEqual(await names({ id: 'u-plan', role: 'planner' }, 'winter'), ['Winter map']);
+  assert.deepEqual(await names(owner, 'winter'), ['Winter map']);
+  assert.deepEqual(await names(leo, 'winter'), []);
+
+  assert.deepEqual(await P.boards(leo, [map.id], db), { canOpen: false, boards: [] });
+  await W.rename(map.id, { name: 'Frost map' }, db);
+  assert.deepEqual(await P.boards(mia, [map.id], db), { canOpen: true, boards: [{ id: map.id, name: 'Frost map' }] });
+  await W.remove(shop.id, 'Owner', db);
+  assert.deepEqual(await P.boards(mia, [shop.id], db), { canOpen: true, boards: [] });
+  assert.deepEqual(await names(mia, 'shop'), []);
+});
+
 test('the routes check who is asking, and a 409 carries the newer copy', async () => {
   const db = await createDb();
   let as = mia;
