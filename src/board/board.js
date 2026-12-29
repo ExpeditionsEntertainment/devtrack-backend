@@ -8,7 +8,7 @@
 //   task       a piece of work on a card (Animations, Mesh, Texture...), each with its own status
 //   subtask    a piece of a task, tracked on its own (Mesh › Texture, Shiny Mesh › Shiny Texture, Icons › Equipment...),
 //              which can have subtasks too (Concept Art › Base Art › Hands), and that's as deep as it goes
-//   status     untasked, in_progress (with the dev doing it), blocked, done
+//   status     untasked, in_progress (with the dev doing it), blocked, done, imported (done and in the game)
 //   block      why a task is blocked, and what unblocked it: a reason is needed to block one,
 //              and a resolution to move it on again (BoardBlock keeps every block, for the history)
 //   delivery   a link to a Discord message sent with "Send to Assets": where the files are
@@ -34,7 +34,10 @@ const DEFAULTS = {
   extraChannels: [], // and these channels (or categories, forums)
 };
 
-const STATUSES = ['untasked', 'in_progress', 'blocked', 'done'];
+const STATUSES = ['untasked', 'in_progress', 'blocked', 'done', 'imported'];
+// Done, or past done: imported into the game. Either way there's nothing left to do on it.
+const FINISHED = ['done', 'imported'];
+const finished = s => FINISHED.includes(s);
 const PREFIX = 'ASS';
 
 // A new unit starts with these, in this order; the order is also how every card's tasks are sorted.
@@ -45,8 +48,8 @@ const UNIT_TEMPLATE = [
 ];
 const ORDER = [/concept/, /anim/, /mesh|model/, /texture/, /aura/, /icon/, /vfx|effect/, /cosmetic|skin/];
 const orderOf = name => { const n = String(name || '').toLowerCase(); const i = ORDER.findIndex(re => re.test(n)); return i < 0 ? ORDER.length : i; };
-const RANK = { blocked: 0, untasked: 1, in_progress: 2, done: 3 };
-// Blocked at the very top (it needs someone to act), then untasked, in progress, and done at the bottom;
+const RANK = { blocked: 0, untasked: 1, in_progress: 2, done: 3, imported: 4 };
+// Blocked at the very top (it needs someone to act), then untasked, in progress, done, and imported at the bottom;
 // within each, the template's order.
 const byBoardOrder = (a, b) => RANK[a.status] - RANK[b.status] || orderOf(a.name) - orderOf(b.name)
   || a.name.localeCompare(b.name) || String(a.createdAt).localeCompare(String(b.createdAt));
@@ -380,8 +383,8 @@ async function board(prisma = getPrisma(), now = new Date()) {
     const state = d.away ? 'away' : working.length ? 'working' : quietFor == null || quietFor >= set.quietDays ? 'quiet' : 'free';
     return {
       ...d, state, lastSeen, quietDays: quietFor == null ? null : Math.floor(quietFor),
-      working, blocked: mine.filter(x => x.status === 'blocked'), doneCount: mine.filter(x => x.status === 'done').length,
-      recentDone: mine.filter(x => x.status === 'done' && x.completedAt).sort((a, b) => new Date(b.completedAt) - new Date(a.completedAt)).slice(0, 3),
+      working, blocked: mine.filter(x => x.status === 'blocked'), doneCount: mine.filter(x => finished(x.status)).length,
+      recentDone: mine.filter(x => finished(x.status) && x.completedAt).sort((a, b) => new Date(b.completedAt) - new Date(a.completedAt)).slice(0, 3),
     };
   });
 
@@ -460,17 +463,17 @@ async function search(text, { withDone = false, limit = 25 } = {}, prisma = getP
   const ident = /^\d+$/.test(q) ? `${PREFIX}-${q}` : /^[a-z]+-\d+$/i.test(q) ? q.toUpperCase() : null;
   if (ident) return all.filter(t => t.identifier.toUpperCase() === ident).map(pick);
   const words = q.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6);
-  return all.filter(t => (withDone || t.status !== 'done') && words.every(w => t.label.toLowerCase().includes(w)))
+  return all.filter(t => (withDone || !finished(t.status)) && words.every(w => t.label.toLowerCase().includes(w)))
     .sort((a, b) => RANK[a.status] - RANK[b.status] || a.label.localeCompare(b.label)).slice(0, limit).map(pick);
 }
 
 // A dev's tasks to send files for: in progress or blocked, and done in the last two weeks, each followed by its subtasks.
 async function tasksOf(devId, prisma = getPrisma(), now = new Date()) {
   const all = await labels(prisma);
-  const recent = t => ['in_progress', 'blocked'].includes(t.status) || (t.status === 'done' && t.completedAt && daysSince(t.completedAt, now) <= 14);
+  const recent = t => ['in_progress', 'blocked'].includes(t.status) || (finished(t.status) && t.completedAt && daysSince(t.completedAt, now) <= 14);
   const mine = all.filter(t => t.devId === devId && recent(t)).sort((a, b) => RANK[a.status] - RANK[b.status] || a.label.localeCompare(b.label));
   const out = [];
-  const open = id => all.filter(x => x.parentId === id).flatMap(s => [...(s.status !== 'done' ? [s] : []), ...open(s.id)]);
+  const open = id => all.filter(x => x.parentId === id).flatMap(s => [...(!finished(s.status) ? [s] : []), ...open(s.id)]);
   for (const t of mine) for (const x of [t, ...open(t.id)]) if (!out.includes(x)) out.push(x);
   return out.slice(0, 25).map(pick);
 }
@@ -500,7 +503,7 @@ async function parentsFor({ channelIds = [], names = [], discordUserId } = {}, p
     if (active(t)) return [4, null];
     return null;
   };
-  return all.filter(t => t.status !== 'done' && !t.parent?.parentId)
+  return all.filter(t => !finished(t.status) && !t.parent?.parentId)
     .map(t => ({ t, r: rank(t) })).filter(x => x.r)
     .sort((a, b) => a.r[0] - b.r[0] || RANK[a.t.status] - RANK[b.t.status] || a.t.label.localeCompare(b.t.label))
     .slice(0, limit).map(({ t, r }) => ({ ...pick(t), devId: t.devId || null, why: r[1] }));
@@ -533,7 +536,7 @@ async function resolveBlock(prisma, taskId, resolution, to, by) {
 // Moving a blocked task on, to anything else, needs the resolution: what unblocked it.
 // Blocking keeps whoever is on the task (or puts devId on it, if given); blocking a blocked task changes the reason.
 async function setStatus(ref, status, devId, by, prisma = getPrisma(), { reason, resolution } = {}) {
-  if (!STATUSES.includes(status)) throw new BoardError(400, 'status must be untasked, in_progress, blocked or done');
+  if (!STATUSES.includes(status)) throw new BoardError(400, 'status must be untasked, in_progress, blocked, done or imported');
   const t = await findTask(ref, prisma);
   let dev = null;
   if (status === 'in_progress' || (status === 'blocked' && devId)) {
@@ -560,9 +563,10 @@ async function setStatus(ref, status, devId, by, prisma = getPrisma(), { reason,
       await prisma.$executeRawUnsafe(`UPDATE "BoardCardTask" SET status = 'in_progress', "devId" = $2, "devName" = $3,
         "startedAt" = CASE WHEN status IN ('in_progress', 'blocked') AND "devId" = $2 THEN COALESCE("startedAt", now()) ELSE now() END,
         "completedAt" = NULL, "updatedAt" = now() WHERE id = $1`, t.id, dev.id, dev.name);
-    } else if (status === 'done') {
-      await prisma.$executeRawUnsafe(`UPDATE "BoardCardTask" SET status = 'done', "completedAt" = CASE WHEN status = 'done' THEN "completedAt" ELSE now() END,
-        "updatedAt" = now() WHERE id = $1`, t.id);
+    } else if (finished(status)) {
+      // Done and imported both keep who did it; going between the two keeps the day it was finished.
+      await prisma.$executeRawUnsafe(`UPDATE "BoardCardTask" SET status = $2, "completedAt" = CASE WHEN status IN ('done', 'imported') THEN COALESCE("completedAt", now()) ELSE now() END,
+        "updatedAt" = now() WHERE id = $1`, t.id, status);
     } else {
       await prisma.$executeRawUnsafe(`UPDATE "BoardCardTask" SET status = 'untasked', "devId" = NULL, "devName" = NULL, "startedAt" = NULL,
         "completedAt" = NULL, "updatedAt" = now() WHERE id = $1`, t.id);
@@ -751,7 +755,8 @@ async function deliver(ref, { url, files = [], note, devId, devName, by } = {}, 
   const was = t.status;
   // The work arriving is what unblocked it.
   if (was === 'blocked') await resolveBlock(prisma, t.id, `Sent to Assets${name ? ` by ${name}` : ''}: ${url}`, 'done', by);
-  if (was !== 'done') {
+  // Already imported stays imported: the link is saved on it all the same.
+  if (!finished(was)) {
     await prisma.$executeRawUnsafe(`UPDATE "BoardCardTask" SET status = 'done', "completedAt" = now(), "updatedAt" = now() WHERE id = $1`, t.id);
     await event(prisma, t.id, was, 'done', name, by);
   }
@@ -791,5 +796,5 @@ module.exports = {
   itemsOf, setStatus, renameTask, addTask, removeTask, createCard, updateCard, archiveCard,
   createUpdate, renameUpdate, removeUpdate, deliver, removeDelivery, deliveriesOf, history, search, tasksOf, parentsFor, working,
   addImage, useImage, image, removeImage, imageUrl, setNotes, addActivity, nextIdentifier, moveTask, orderSubtasks,
-  BoardError, DEFAULTS, UNIT_TEMPLATE, STATUSES, byBoardOrder, orderOf,
+  BoardError, DEFAULTS, UNIT_TEMPLATE, STATUSES, finished, byBoardOrder, orderOf,
 };

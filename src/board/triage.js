@@ -161,7 +161,8 @@ function messagesText(msgs) {
 }
 
 // A status suggestion for a task that already has that status changes nothing.
-const SAME = { mark_done: 'done', mark_untasked: 'untasked', mark_blocked: 'blocked' };
+// (Imported is past done, so "it's done" about an imported task changes nothing either.)
+const SAME = { mark_done: ['done', 'imported'], mark_untasked: ['untasked'], mark_blocked: ['blocked'] };
 
 let running = null;
 async function triage(prisma = getPrisma(), ask = askClaude) {
@@ -187,7 +188,7 @@ async function triage(prisma = getPrisma(), ask = askClaude) {
         issue: byIdent.has(s.issue) ? s.issue : '', dev: roster.has(s.dev) ? s.dev : '',
       })).filter(s => ACTIONS.includes(s.action) && s.message_ids.length && (s.issue || s.action === 'needs_reply')
         && !(s.action === 'mark_in_progress' && !s.dev)
-        && !(SAME[s.action] && byIdent.get(s.issue)?.status === SAME[s.action])); // nothing to change
+        && !SAME[s.action]?.includes(byIdent.get(s.issue)?.status)); // nothing to change
     } catch (err) {
       // Without Claude the messages still reach the list: one item per person per place, to read through.
       error = err.message;

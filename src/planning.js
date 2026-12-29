@@ -1102,7 +1102,7 @@ async function cards(user, refs, prisma = getPrisma()) {
   try {
     const rows = await prisma.$queryRawUnsafe(`SELECT c.identifier, c.name, c.kind, c.rarity,
         (SELECT count(*)::int FROM "BoardCardTask" t WHERE t."cardId" = c.id) AS tasks,
-        (SELECT count(*)::int FROM "BoardCardTask" t WHERE t."cardId" = c.id AND t.status = 'done') AS done
+        (SELECT count(*)::int FROM "BoardCardTask" t WHERE t."cardId" = c.id AND t.status IN ('done', 'imported')) AS done
       FROM "BoardCard" c WHERE upper(c.identifier) = ANY($1::text[]) AND NOT c.archived`, list);
     return rows.map(r => ({ ref: r.identifier, name: r.name, kind: r.kind, rarity: r.rarity || null, tasks: r.tasks, done: r.done }));
   } catch { return []; }
