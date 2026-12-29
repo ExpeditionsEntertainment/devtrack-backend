@@ -90,7 +90,7 @@ test('the one-time copy from Linear: cards, tasks, subtasks, statuses, devs, upd
   const icons = u.tasks.find(t => t.name === 'Icons');
   assert.deepEqual(icons.subtasks.map(s => [s.name, s.status, s.devName]), [['Equipment', 'done', 'Lyft'], ['Evo Item', 'done', 'Lyft']]);
   assert.deepEqual(u.tasks.find(t => t.name === 'Mesh').deliveries[0].files, ['rukia.fbx'], 'files sent to Linear are kept as a delivery');
-  assert.deepEqual(b.counts, { untasked: 3, in_progress: 2, blocked: 0, done: 4, checkin: 1 });
+  assert.deepEqual(b.counts, { untasked: 3, in_progress: 2, blocked: 0, done: 4, imported: 0, checkin: 1 });
 
   const [old] = await prisma.$queryRawUnsafe(`SELECT title FROM "BoardTask" WHERE id = 'old-1'`);
   assert.equal(old.title, 'An old board task', 'the other feature\'s table is left alone');
@@ -175,6 +175,31 @@ test('statuses are DevTrack\'s own, re-sort the card, and land in the history', 
   assert.equal(u.tasks.find(t => t.name === 'Aura').devName, null, 'untasked takes the dev off');
   const h = await B.history(L.aura.identifier, prisma);
   assert.deepEqual(h.events.map(e => [e.from, e.to, e.dev, e.by]), [['in_progress', 'untasked', 'Lyft', 'Alex'], ['untasked', 'in_progress', 'Lyft', 'Alex']]);
+});
+
+test('imported: past done, keeps who did it and the day it was finished, counted, sorted last, and left alone by Discord', async () => {
+  const { prisma, L } = await setup();
+  const ruku = (await devs.list(prisma)).find(d => d.name === 'Ruku');
+  await B.setStatus(L.texture.identifier, 'done', null, 'Alex', prisma);
+  const doneAt = rukiaOf(await B.board(prisma, NOW)).tasks.find(t => t.name === 'Texture').completedAt;
+  await B.setStatus(L.texture.identifier, 'imported', null, 'Alex', prisma);
+  let u = rukiaOf(await B.board(prisma, NOW));
+  const tex = u.tasks.find(t => t.name === 'Texture');
+  assert.deepEqual([tex.status, tex.devName, tex.completedAt], ['imported', 'Ruku', doneAt], 'done → imported keeps the dev and the day');
+  assert.equal(u.tasks.at(-1).name, 'Texture', 'imported sorts to the bottom');
+  assert.equal(u.counts.imported, 1);
+  // Straight from untasked works too, and gets a finish day.
+  await B.setStatus(L.aura.identifier, 'imported', null, 'Alex', prisma);
+  u = rukiaOf(await B.board(prisma, NOW));
+  assert.ok(u.tasks.find(t => t.name === 'Aura').completedAt);
+  // Finished, like done: not offered in search or as a parent for a new subtask.
+  assert.equal((await B.search('rukia texture', {}, prisma)).some(t => t.name === 'Texture'), false);
+  assert.equal((await B.parentsFor({ names: ['rukia'] }, prisma)).some(t => t.name === 'Texture'), false);
+  // A link sent for it later is saved, and it stays imported.
+  const r = await B.deliver(L.texture.identifier, { url: 'https://discord.com/channels/1/2/3', devId: ruku.id, by: 'Alex' }, prisma);
+  assert.deepEqual([r.was, r.task.status], ['imported', 'imported']);
+  const h = await B.history(L.texture.identifier, prisma);
+  assert.deepEqual(h.events.slice(0, 2).map(e => [e.from, e.to]), [['done', 'imported'], ['in_progress', 'done']]);
 });
 
 test('Send to Assets: a link to the message, the files named, the task done and the dev on it; search and a dev\'s tasks for Discord', async () => {
