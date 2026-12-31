@@ -1,5 +1,5 @@
 // asset-requests.js
-// Asking for an asset from Planning. A planner right-clicks words or a picture on a page (or types
+// Asking for an asset from Planning, or for a picture on a whiteboard. A planner right-clicks words or a picture on a page (or types
 // /asset request); it lands in the Asset requests tab of the Assets board, oldest first.
 //
 // A request keeps, as they were when it was sent:
@@ -8,6 +8,7 @@
 //                    ones that couldn't be copied. Without any, the details have to say it all (noImage).
 //   context          where it came from: the teamspace, every page above it with its properties when
 //                    it's a database row (Rarity, Stage...), and the headings it sits under
+//                    (from a whiteboard: the board, its picked elements and the section they are in)
 // and points at the update and the Assets card it's for, worked out from the page and changeable
 // before it's sent.
 //
@@ -45,6 +46,8 @@ async function ensureSchema(prisma = getPrisma()) {
   await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "AssetRequest_page" ON "AssetRequest" ("pageId")`);
   await prisma.$executeRawUnsafe(`ALTER TABLE "AssetRequest" ADD COLUMN IF NOT EXISTS "assetType" TEXT`);
   await prisma.$executeRawUnsafe(`ALTER TABLE "AssetRequest" ADD COLUMN IF NOT EXISTS "editedAt" TIMESTAMP`);
+  await prisma.$executeRawUnsafe(`ALTER TABLE "AssetRequest" ADD COLUMN IF NOT EXISTS "boardId" TEXT`);
+  await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "AssetRequest_board" ON "AssetRequest" ("boardId")`);
   await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "AssetType" (
     "id" TEXT PRIMARY KEY, "name" TEXT NOT NULL, "createdBy" TEXT, "createdAt" TIMESTAMP NOT NULL DEFAULT now())`);
   await prisma.$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "AssetType_name" ON "AssetType" (lower(name))`);
@@ -132,13 +135,40 @@ async function lookAround(user, pageId, { block, at } = {}, prisma) {
   return { space, pages, section, updates, cards, near, card, update, knows: c => titles.has(plain(c.name)) };
 }
 
+/**
+ * The same for things picked on a whiteboard: the section (frame) they are in, a card named by the
+ * section, by text picked along with them or by the board, and the update. The board's own update
+ * counts when it has just one. Who may open the board is checked by its routes.
+ */
+async function lookAtBoard(user, boardId, elementIds, prisma) {
+  await ensureSchema(prisma);
+  const board = await require('./whiteboards').get(boardId, prisma);
+  const byId = new Map(board.elements.filter(e => !e.isDeleted).map(e => [e.id, e]));
+  const picked = (Array.isArray(elementIds) ? elementIds : []).slice(0, 50).map(id => byId.get(String(id))).filter(Boolean);
+  const frame = picked.map(e => byId.get(e.frameId)).find(f => f && typeof f.name === 'string' && f.name.trim());
+  const section = frame ? [frame.name.trim().slice(0, 120)] : [];
+  const said = picked.filter(e => e.type === 'text').map(e => String(e.originalText || e.text || ''));
+  const updates = await prisma.$queryRawUnsafe(`SELECT id, name FROM "BoardUpdate" ORDER BY "createdAt" DESC, name`);
+  const cards = await prisma.$queryRawUnsafe(`SELECT identifier AS ref, name, kind, rarity, element, category, "updateId" FROM "BoardCard" WHERE NOT archived ORDER BY name`);
+  const names = [...said, ...section, board.name];
+  const near = [...new Set(names.flatMap(t => { const p = plain(t); return p ? cards.filter(c => plain(c.name) === p) : []; }))].slice(0, 30);
+  const card = near[0] || null;
+  const own = updates.filter(u => board.updateIds.includes(u.id));
+  const update = updates.find(u => u.id === card?.updateId) || (own.length === 1 && own[0]) || names.map(t => updateNamed(t, updates)).find(Boolean) || null;
+  const titles = new Set(names.map(plain));
+  return { space: null, pages: [], board: { id: board.id, name: board.name, elements: picked.map(e => e.id) }, section, updates, cards, near, card, update, knows: c => titles.has(plain(c.name)) };
+}
+
 /** For the request form: where this is, and what it looks like it's for. */
-async function context(user, pageId, spot = {}, prisma = getPrisma()) {
-  const a = await lookAround(user, pageId, spot, prisma);
+const context = async (user, pageId, spot = {}, prisma = getPrisma()) => formOf(user, await lookAround(user, pageId, spot, prisma), prisma);
+const boardContext = async (user, boardId, elementIds, prisma = getPrisma()) => formOf(user, await lookAtBoard(user, boardId, elementIds, prisma), prisma);
+
+async function formOf(user, a, prisma) {
   const all = await P.seesCards(user, prisma);
   const list = all ? [...a.near, ...a.cards.filter(c => !a.near.includes(c))] : a.near;
   return {
     space: a.space,
+    board: a.board || null,
     pages: a.pages.map(p => ({ id: p.id, title: p.title, icon: p.icon, props: p.props })),
     section: a.section,
     updates: a.updates,
@@ -201,6 +231,7 @@ async function readImage(im, store) {
   return { url: im.url };
 }
 
+/** On a page ({ pageId, blockId, at }), or on a whiteboard ({ boardId, elementIds }): the whiteboard's routes send those, Planning's never do. */
 async function create(user, body = {}, prisma = getPrisma(), store = require('./bucket')) {
   const title = clean(String(body.title ?? '').replace(/\s+/g, ' '), LIMITS.title, 'name');
   const details = clean(body.details, LIMITS.details, 'details');
@@ -211,7 +242,8 @@ async function create(user, body = {}, prisma = getPrisma(), store = require('./
   if (!sent.length && !noImage) throw new AssetRequestError(400, 'Add a picture, or tick No image and describe it');
   if (noImage && details.length < LIMITS.least) throw new AssetRequestError(400, `Without a picture, describe it in detail (at least ${LIMITS.least} characters)`);
 
-  const a = await lookAround(user, body.pageId, { block: body.blockId, at: body.at }, prisma);
+  const a = body.boardId ? await lookAtBoard(user, body.boardId, body.elementIds, prisma)
+    : await lookAround(user, body.pageId, { block: body.blockId, at: body.at }, prisma);
   const assetType = await typeNamed(body.assetType, prisma);
   let card = null;
   if (body.cardRef) {
@@ -243,14 +275,14 @@ async function create(user, body = {}, prisma = getPrisma(), store = require('./
     }
   }
   const where = {
-    space: a.space, section: a.section, update: update?.name || null,
+    space: a.space, ...(a.board ? { board: a.board } : {}), section: a.section, update: update?.name || null,
     pages: a.pages.map(p => ({ id: p.id, title: p.title, icon: p.icon, props: p.props })),
     card: card && { ref: card.ref, name: card.name, kind: card.kind, rarity: card.rarity || null, element: card.element || null, category: card.category || null },
   };
-  await prisma.$executeRawUnsafe(`INSERT INTO "AssetRequest" (id, title, details, "noImage", links, context, "spaceId", "pageId", "blockId", "updateId", "cardRef", "userId", "userName", "assetType")
-    VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14)`, id, title, details, noImage, JSON.stringify(links), JSON.stringify(where),
-  a.space.id, a.pages.at(-1).id, body.blockId ? String(body.blockId).slice(0, 80) : null, update?.id || null, card?.ref || null,
-  user?.id ? String(user.id) : null, user?.name || user?.email || null, assetType);
+  await prisma.$executeRawUnsafe(`INSERT INTO "AssetRequest" (id, title, details, "noImage", links, context, "spaceId", "pageId", "blockId", "updateId", "cardRef", "userId", "userName", "assetType", "boardId")
+    VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15)`, id, title, details, noImage, JSON.stringify(links), JSON.stringify(where),
+  a.space?.id || null, a.pages.at(-1)?.id || null, !a.board && body.blockId ? String(body.blockId).slice(0, 80) : null, update?.id || null, card?.ref || null,
+  user?.id ? String(user.id) : null, user?.name || user?.email || null, assetType, a.board?.id || null);
   return brief(await find(id, prisma));
 }
 
@@ -290,7 +322,7 @@ async function find(id, prisma) {
 }
 
 const brief = r => ({
-  id: r.id, title: r.title, pageId: r.pageId, status: r.status, reply: r.reply || null, resultRef: r.resultRef || null,
+  id: r.id, title: r.title, pageId: r.pageId || null, boardId: r.boardId || null, status: r.status, reply: r.reply || null, resultRef: r.resultRef || null,
   by: r.userName || 'Someone', handledBy: r.handledBy || null, handledAt: r.handledAt || null, createdAt: r.createdAt,
   assetType: r.assetType || null, editedAt: r.editedAt || null,
 });
@@ -306,6 +338,13 @@ async function ofPage(user, pageId, prisma = getPrisma()) {
   await ensureSchema(prisma);
   await P.trail(user, pageId, 'viewer', prisma);
   return (await prisma.$queryRawUnsafe(`SELECT * FROM "AssetRequest" WHERE "pageId" = $1 ORDER BY "createdAt" DESC LIMIT 50`, String(pageId))).map(r => mineOf(r, user));
+}
+
+/** What was asked for from a whiteboard and where it stands, each with the elements it was about. */
+async function ofBoard(user, boardId, prisma = getPrisma()) {
+  await ensureSchema(prisma);
+  return (await prisma.$queryRawUnsafe(`SELECT * FROM "AssetRequest" WHERE "boardId" = $1 ORDER BY "createdAt" DESC LIMIT 200`, String(boardId)))
+    .map(r => ({ ...brief(r), elements: json(r.context)?.board?.elements || [] }));
 }
 
 async function openCount(prisma = getPrisma()) {
@@ -348,11 +387,12 @@ function noteOf(r) {
   const links = json(r.links) || [];
   const base = (process.env.DASHBOARD_URL || 'https://aedevtrack.netlify.app').replace(/\/+$/, '');
   return [
-    `Asset request from ${r.userName || 'Planning'}: ${r.title}`,
+    `Asset request from ${r.userName || (r.boardId ? 'Whiteboard' : 'Planning')}: ${r.title}`,
     r.assetType && `Type: ${r.assetType}`,
     r.details,
-    `From: ${[c.space?.name, ...(c.pages || []).map(p => p.title || 'Untitled'), ...(c.section || [])].filter(Boolean).join(' › ')}`,
-    `${base}/planning/p/${encodeURIComponent(r.pageId)}`,
+    `From: ${[c.board && `Whiteboard “${c.board.name}”`, c.space?.name, ...(c.pages || []).map(p => p.title || 'Untitled'), ...(c.section || [])].filter(Boolean).join(' › ')}`,
+    r.boardId ? `${base}/whiteboard/${encodeURIComponent(r.boardId)}${c.board?.elements?.[0] ? `?find=${encodeURIComponent(c.board.elements[0])}` : ''}`
+      : `${base}/planning/p/${encodeURIComponent(r.pageId)}`,
     ...links.map(l => `Picture: ${l}`),
   ].filter(Boolean).join('\n');
 }
@@ -396,4 +436,4 @@ async function reopen(id, prisma = getPrisma()) {
   return brief(await find(id, prisma));
 }
 
-module.exports = { LIMITS, DEFAULT_TYPES, AssetRequestError, ensureSchema, sectionOf, updateNamed, context, types, addType, create, edit, ofPage, openCount, list, accept, decline, reopen };
+module.exports = { LIMITS, DEFAULT_TYPES, AssetRequestError, ensureSchema, sectionOf, updateNamed, context, boardContext, types, addType, create, edit, ofPage, ofBoard, openCount, list, accept, decline, reopen };

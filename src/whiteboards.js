@@ -35,6 +35,7 @@ const LIMITS = {
   previewBytes: 400 * 1024,
   category: 24,
   categories: 8,
+  updates: 20,
 };
 // Pictures only as raster images: an SVG can carry script.
 const FILE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
@@ -83,6 +84,8 @@ async function ensureSchema(prisma = getPrisma()) {
   await prisma.$executeRawUnsafe(`ALTER TABLE "Whiteboard" ADD COLUMN IF NOT EXISTS "projectId" TEXT`);
   await prisma.$executeRawUnsafe(`ALTER TABLE "Whiteboard" ADD COLUMN IF NOT EXISTS "authors" JSONB NOT NULL DEFAULT '{}'::jsonb`);
   await prisma.$executeRawUnsafe(`ALTER TABLE "Whiteboard" ADD COLUMN IF NOT EXISTS "categories" JSONB NOT NULL DEFAULT '[]'::jsonb`);
+  // The game updates it is for: ids of the Assets board's own ("BoardUpdate").
+  await prisma.$executeRawUnsafe(`ALTER TABLE "Whiteboard" ADD COLUMN IF NOT EXISTS "updateIds" JSONB NOT NULL DEFAULT '[]'::jsonb`);
   ready.add(prisma);
 }
 
@@ -152,7 +155,8 @@ function credit(authors, { added = [], edited = [] }, by, at = new Date().toISOS
 
 const live = elements => elements.filter(e => !e.isDeleted).length;
 const view = r => ({
-  id: r.id, name: r.name, projectId: r.projectId || null, categories: (Array.isArray(json(r.categories)) ? json(r.categories) : []), version: r.version, preview: r.preview || null,
+  id: r.id, name: r.name, projectId: r.projectId || null, categories: (Array.isArray(json(r.categories)) ? json(r.categories) : []),
+  updateIds: (Array.isArray(json(r.updateIds)) ? json(r.updateIds) : []), version: r.version, preview: r.preview || null,
   shapes: r.shapes ?? null, createdBy: r.createdBy || null, updatedBy: r.updatedBy || null,
   createdAt: r.createdAt, updatedAt: r.updatedAt,
 });
@@ -166,7 +170,7 @@ async function row(id, prisma) {
 /** Every board, newest change first, without their scenes. */
 async function list(prisma = getPrisma()) {
   await ensureSchema(prisma);
-  const rows = await prisma.$queryRawUnsafe(`SELECT id, name, "projectId", categories, version, preview, "createdBy", "updatedBy", "createdAt", "updatedAt",
+  const rows = await prisma.$queryRawUnsafe(`SELECT id, name, "projectId", categories, "updateIds", version, preview, "createdBy", "updatedBy", "createdAt", "updatedAt",
     (SELECT count(*)::int FROM jsonb_array_elements(elements) e WHERE NOT COALESCE((e->>'isDeleted')::boolean, false)) AS shapes
     FROM "Whiteboard" WHERE NOT archived ORDER BY "updatedAt" DESC, name`);
   return rows.map(view);
@@ -206,12 +210,29 @@ async function categories(prisma = getPrisma()) {
   return rows.map(r => r.name).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
 }
 
-async function create(name, by, prisma = getPrisma(), projectId = null, cats = []) {
+/** The game updates on the Assets board, newest first: what a board can be marked as for. */
+async function updates(prisma = getPrisma()) {
+  await require('./board/board').ensureSchema(prisma);
+  return prisma.$queryRawUnsafe(`SELECT id, name FROM "BoardUpdate" ORDER BY "createdAt" DESC, name`);
+}
+
+/** Update ids as sent, without repeats or ones that have since been taken off the Assets board. */
+async function updatesFor(list, prisma) {
+  if (list == null) return [];
+  if (!Array.isArray(list)) throw new WhiteboardError(400, 'Updates come as a list');
+  const there = new Set((await updates(prisma)).map(u => u.id));
+  const out = [...new Set(list.map(String))].filter(id => there.has(id));
+  if (out.length > LIMITS.updates) throw new WhiteboardError(400, `A board can be for ${LIMITS.updates} updates at most`);
+  return out;
+}
+
+async function create(name, by, prisma = getPrisma(), projectId = null, cats = [], updateIds = []) {
   await ensureSchema(prisma);
   const id = newId();
   const project = await projectFor(projectId, prisma);
   const tags = await categoriesFor(cats, prisma);
-  await prisma.$executeRawUnsafe(`INSERT INTO "Whiteboard" (id, name, "projectId", "createdBy", "updatedBy", categories) VALUES ($1, $2, $3, $4, $4, $5::jsonb)`, id, cleanName(name), project, by || null, JSON.stringify(tags));
+  const isFor = await updatesFor(updateIds, prisma);
+  await prisma.$executeRawUnsafe(`INSERT INTO "Whiteboard" (id, name, "projectId", "createdBy", "updatedBy", categories, "updateIds") VALUES ($1, $2, $3, $4, $4, $5::jsonb, $6::jsonb)`, id, cleanName(name), project, by || null, JSON.stringify(tags), JSON.stringify(isFor));
   return view({ ...(await row(id, prisma)), shapes: 0 });
 }
 
@@ -352,7 +373,7 @@ async function restoreVersion(id, versionId, by, prisma = getPrisma()) {
 /** The deleted boards, latest first: deleting one stamps who and when as its last change. */
 async function deleted(prisma = getPrisma()) {
   await ensureSchema(prisma);
-  return (await prisma.$queryRawUnsafe(`SELECT id, name, "projectId", categories, version, preview, "createdBy", "updatedBy", "createdAt", "updatedAt"
+  return (await prisma.$queryRawUnsafe(`SELECT id, name, "projectId", categories, "updateIds", version, preview, "createdBy", "updatedBy", "createdAt", "updatedAt"
     FROM "Whiteboard" WHERE archived ORDER BY "updatedAt" DESC LIMIT 200`)).map(view);
 }
 
@@ -364,12 +385,13 @@ async function restore(id, by, prisma = getPrisma()) {
   return view({ ...r, shapes: live(r.elements) });
 }
 
-/** Rename a board, move it to another project, or set its categories: { name?, projectId?, categories? } (projectId null for none). */
+/** Rename a board, move it to another project, or set its updates or categories: { name?, projectId?, updateIds?, categories? } (projectId null for none). */
 async function rename(id, change, prisma = getPrisma()) {
   await ensureSchema(prisma);
   const body = typeof change === 'object' && change !== null ? change : { name: change };
   const r = await row(id, prisma);
-  if (body.name === undefined && body.projectId === undefined && body.categories === undefined) throw new WhiteboardError(400, 'Nothing to change');
+  if (body.name === undefined && body.projectId === undefined && body.categories === undefined && body.updateIds === undefined) throw new WhiteboardError(400, 'Nothing to change');
+  if (body.updateIds !== undefined) await prisma.$executeRawUnsafe(`UPDATE "Whiteboard" SET "updateIds" = $1::jsonb WHERE id = $2`, JSON.stringify(await updatesFor(body.updateIds, prisma)), r.id);
   if (body.categories !== undefined) await prisma.$executeRawUnsafe(`UPDATE "Whiteboard" SET categories = $1::jsonb WHERE id = $2`, JSON.stringify(await categoriesFor(body.categories, prisma)), r.id);
   if (body.name !== undefined) await prisma.$executeRawUnsafe(`UPDATE "Whiteboard" SET name = $1 WHERE id = $2`, cleanName(body.name), r.id);
   if (body.projectId !== undefined) await prisma.$executeRawUnsafe(`UPDATE "Whiteboard" SET "projectId" = $1 WHERE id = $2`, await projectFor(body.projectId, prisma), r.id);
@@ -555,4 +577,4 @@ async function setPreview(id, dataURL, prisma = getPrisma()) {
   return { ok: true };
 }
 
-module.exports = { LIMITS, WhiteboardError, ensureSchema, merge, credit, author, list, categories, create, get, changes, save, rename, remove, projects, createProject, renameProject, removeProject, deleted, restore, versions, version, restoreVersion, addFiles, file, files, moveFiles, startMoving, setPreview };
+module.exports = { LIMITS, WhiteboardError, ensureSchema, merge, credit, author, list, categories, updates, create, get, changes, save, rename, remove, projects, createProject, renameProject, removeProject, deleted, restore, versions, version, restoreVersion, addFiles, file, files, moveFiles, startMoving, setPreview };

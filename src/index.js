@@ -65,6 +65,7 @@ app.use('/api/revenue/admin/import', express.json({ limit: '25mb' }));
 // A model's names come with its bending parts' anchor/loosen paint (up to 2,000 brush dabs a part).
 app.use('/api/models', express.json({ limit: '5mb' }));
 // A whiteboard's scene is saved whole, and its pictures come as data URLs.
+app.use(/^\/api\/whiteboards\/[^/]+\/asset-requests/, express.json({ limit: '16mb' })); // up to four pictures, as data URLs
 app.use('/api/whiteboards', express.json({ limit: '8mb' }));
 // A Planning page's body is saved whole.
 app.use('/api/plan/asset-requests', express.json({ limit: '16mb' })); // its pictures come as data URLs

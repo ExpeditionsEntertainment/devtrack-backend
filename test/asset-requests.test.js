@@ -188,6 +188,56 @@ test('whoever sent a request can fix it while it waits; nobody else, and not onc
   assert.equal((await R.ofPage(mia, s.inner.id, s.db)).find(x => x.id === r.id).canEdit, false);
 });
 
+test('from a whiteboard: the board, its section, the unit and the update go along', async () => {
+  const W = require('../src/whiteboards');
+  const s = await setup();
+  const board = await W.create('Icons', 'Leo', s.db, null, [], [s.spring.id, s.spring.id, 'gone']);
+  assert.deepEqual(board.updateIds, [s.spring.id], 'no repeats, and none that are not on the Assets board');
+  const el = (id, extra) => ({ id, version: 1, versionNonce: 1, index: `a${id}`, x: 0, y: 0, ...extra });
+  await W.save(board.id, { elements: [el('f', { type: 'frame', name: 'Rukia' }), el('i', { type: 'image', frameId: 'f' }), el('j', { type: 'image' }), el('t', { type: 'text', text: 'Aizen' })], baseVersion: 0 }, 'Leo', s.db);
+
+  // In a section with a unit's name: that unit and its own update. Leo can't open the Assets board, but the section says it.
+  const c = await R.boardContext(leo, board.id, ['i'], s.db);
+  assert.deepEqual([c.board.name, c.section, c.cardRef, c.updateId], ['Icons', ['Rukia'], s.rukia.identifier, s.winter.id]);
+  assert.deepEqual(c.cards.map(x => x.name), ['Rukia']);
+  // Text picked along with it names the unit too; on its own, the board's one update.
+  assert.equal((await R.boardContext(mia, board.id, ['j', 't'], s.db)).cardRef, s.aizen.identifier);
+  const loose = await R.boardContext(mia, board.id, ['j'], s.db);
+  assert.deepEqual([loose.section, loose.cardRef, loose.updateId], [[], null, s.spring.id]);
+
+  const made = await R.create(leo, { boardId: board.id, elementIds: ['i'], title: 'Ability icon', images: [{ data: PNG }], cardRef: c.cardRef, updateId: c.updateId, assetType: 'icon' }, s.db, noStore);
+  assert.deepEqual([made.boardId, made.pageId, made.assetType], [board.id, null, 'Icon']);
+  assert.deepEqual((await R.ofBoard(leo, board.id, s.db)).map(r => [r.title, r.status, r.elements]), [['Ability icon', 'new', ['i']]]);
+  const [waiting] = (await R.list(s.db)).open;
+  assert.deepEqual([waiting.context.board.name, waiting.images.length], ['Icons', 1]);
+  const taken = await R.accept(made.id, { card: s.rukia.identifier }, 'Owner', s.db);
+  const task = await B.findTask(taken.resultRef, s.db);
+  const [note] = await s.db.$queryRawUnsafe('SELECT text FROM "BoardNote" WHERE "issueId" = $1', task.id);
+  assert.match(note.text, new RegExp(`From: Whiteboard “Icons” › Rukia\\n.*/whiteboard/${board.id}\\?find=i`));
+  await assert.rejects(R.create(leo, { boardId: 'nope', title: 'X', images: [{ data: PNG }] }, s.db, noStore), { status: 404 });
+});
+
+test('Planning\'s own route never takes a whiteboard, which has its own access', async t => {
+  const s = await setup();
+  const W = require('../src/whiteboards');
+  const { whiteboardRouter } = require('../src/routes/whiteboards');
+  const board = await W.create('Icons', 'Leo', s.db);
+  const app = express();
+  const guard = [(req, _res, next) => { req.user = leo; next(); }];
+  app.use('/api/plan', planningRouter({ guard, prisma: s.db }));
+  app.use('/api/whiteboards', whiteboardRouter({ guard, prisma: s.db }));
+  const server = app.listen(0);
+  t.after(() => server.close());
+  const post = (path, body) => fetch(`http://127.0.0.1:${server.address().port}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const body = { boardId: board.id, title: 'Icon', noImage: true, details: 'A round icon with a snowflake on it' };
+  assert.notEqual((await post('/api/plan/asset-requests', body)).status, 201);
+  assert.equal((await post(`/api/whiteboards/${board.id}/asset-requests`, body)).status, 201);
+  const get = async path => (await fetch(`http://127.0.0.1:${server.address().port}${path}`)).json();
+  assert.deepEqual((await get('/api/whiteboards/updates')).map(u => u.name).sort(), ['Spring Update [7.0]', 'Winter Update [6.0]']);
+  assert.equal((await get('/api/whiteboards/asset-types')).length, 3);
+  assert.equal((await get(`/api/whiteboards/${board.id}/asset-requests`)).length, 1);
+});
+
 test('over HTTP, with pictures bigger than a page may be', async () => {
   const s = await setup();
   const app = express();

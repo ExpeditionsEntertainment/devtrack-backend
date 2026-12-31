@@ -22,6 +22,10 @@
 //   GET    /:id/files/:fileId one picture as an image file, which the browser keeps: a stored
 //                             picture never changes, so it is only fetched once per browser
 //   PUT    /:id/preview       the small picture for the list { dataURL }
+//   GET    /updates           the game updates a board can be for (the Assets board's)
+//   GET    /asset-types       the asset types to pick from; POST { name } adds one
+//   GET    /:id/asset-context?elements=a,b  what an asset asked for here would be for
+//   GET    /:id/asset-requests  what was asked for from this board, and where it stands; POST asks
 //   POST   /:id/pointer       where your mouse is { x, y, down } or { gone: true }: passed on
 //                             as whiteboard.pointer so the others see your cursor with your name
 //
@@ -32,6 +36,7 @@ const express = require('express');
 const auth = require('../middleware/auth');
 const { requirePageAccess } = require('../middleware/page-access');
 const W = require('../whiteboards');
+const R = require('../asset-requests');
 
 const who = req => req.user?.name || req.user?.email || null;
 
@@ -46,18 +51,30 @@ function whiteboardRouter({ guard = [auth, requirePageAccess('whiteboard', { rol
   const router = express.Router();
   const db = () => prisma || undefined;
   const wrap = fn => (req, res) => fn(req, res).catch(err => {
-    if (!(err instanceof W.WhiteboardError)) console.error('[Whiteboards]', err);
+    if (!(err instanceof W.WhiteboardError) && !(err instanceof R.AssetRequestError)) console.error('[Whiteboards]', err);
     res.status(err.status || 500).json({ error: err.status ? err.message : 'Something went wrong. Nothing was changed.' });
   });
 
+  router.use('/:id/asset-requests', express.json({ limit: '16mb' })); // up to four pictures
   router.use(express.json({ limit: '8mb' }));
   router.use(...guard);
 
   router.get('/', wrap(async (req, res) => res.json(await W.list(db()))));
   router.post('/', wrap(async (req, res) => {
-    const board = await W.create(req.body?.name, who(req), db(), req.body?.projectId, req.body?.categories);
+    const board = await W.create(req.body?.name, who(req), db(), req.body?.projectId, req.body?.categories, req.body?.updateIds);
     announce(board.id, 'created', req, board.version);
     res.status(201).json(board);
+  }));
+  router.get('/updates', wrap(async (req, res) => res.json(await W.updates(db()))));
+  // Asking for an asset from a picture on a board (asset-requests.js), for people who may not have Planning.
+  router.get('/asset-types', wrap(async (req, res) => res.json(await R.types(db()))));
+  router.post('/asset-types', wrap(async (req, res) => res.status(201).json(await R.addType(req.user, req.body?.name, db()))));
+  router.get('/:id/asset-context', wrap(async (req, res) => res.json(await R.boardContext(req.user, req.params.id, String(req.query.elements || '').split(',').filter(Boolean), db()))));
+  router.get('/:id/asset-requests', wrap(async (req, res) => res.json(await R.ofBoard(req.user, req.params.id, db()))));
+  router.post('/:id/asset-requests', wrap(async (req, res) => {
+    const out = await R.create(req.user, { ...req.body, pageId: undefined, boardId: req.params.id }, db());
+    try { require('../events').broadcast('asset-request.changed', { id: out.id, boardId: out.boardId, status: out.status }); } catch { /* nobody listening */ }
+    res.status(201).json(out);
   }));
   router.get('/categories', wrap(async (req, res) => res.json(await W.categories(db()))));
   router.get('/projects', wrap(async (req, res) => res.json(await W.projects(db()))));
@@ -87,7 +104,7 @@ function whiteboardRouter({ guard = [auth, requirePageAccess('whiteboard', { rol
     res.json(out);
   }));
   router.patch('/:id', wrap(async (req, res) => {
-    const board = await W.rename(req.params.id, { name: req.body?.name, projectId: req.body?.projectId, categories: req.body?.categories }, db());
+    const board = await W.rename(req.params.id, { name: req.body?.name, projectId: req.body?.projectId, categories: req.body?.categories, updateIds: req.body?.updateIds }, db());
     announce(board.id, 'name', req, board.version);
     res.json(board);
   }));
