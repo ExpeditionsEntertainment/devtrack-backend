@@ -192,7 +192,7 @@ function planningRouter({ guard = [auth, requirePageAccess('planning', { roles: 
     res.json(out);
   }));
   router.post('/asset-requests', wrap(async (req, res) => {
-    const out = await R.create(req.user, req.body || {}, db());
+    const out = await R.create(req.user, { ...req.body, boardId: undefined }, db());
     try { require('../events').broadcast('asset-request.changed', { id: out.id, pageId: out.pageId, status: out.status }); } catch { /* nobody listening */ }
     res.status(201).json(out);
   }));
