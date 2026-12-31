@@ -79,6 +79,40 @@ test('pages nest, keep their order, and cannot go inside themselves', async () =
   await assert.rejects(P.createPage(mia, other.id, { parentId: u6.id }, db), /another teamspace/);
 });
 
+test('a page moves to another teamspace with everything under it, given edit rights in both', async () => {
+  const db = await createDb();
+  const guild = await P.createSpace(mia, { name: 'Guild Rework' }, db);
+  const master = await P.createSpace(mia, { name: 'Master Planner' }, db);
+  await P.createPage(mia, master.id, { title: 'Already here' }, db);
+  const page = await P.createPage(mia, guild.id, { title: 'Guild Rework' }, db);
+  const sub = await P.createPage(mia, guild.id, { parentId: page.id, title: 'Ranks' }, db);
+  const units = await P.createPage(mia, guild.id, { parentId: page.id, title: 'Perks', kind: 'database' }, db);
+  const row = await P.createPage(mia, guild.id, { parentId: units.id, title: 'Faster raids' }, db);
+  const binned = await P.createPage(mia, guild.id, { parentId: page.id, title: 'Old idea' }, db);
+  await P.archivePage(mia, binned.id, db);
+
+  // Leo can edit where it is but only view where it would go.
+  await P.setMember(mia, guild.id, 'u-leo', 'editor', db);
+  await P.setMember(mia, master.id, 'u-leo', 'viewer', db);
+  await assert.rejects(P.movePage(leo, page.id, { spaceId: master.id }, db), { status: 403 });
+  // Under a page of the teamspace it is leaving, but sent to another: refused.
+  await assert.rejects(P.movePage(mia, sub.id, { spaceId: master.id, parentId: page.id }, db), /not in the teamspace/);
+
+  const moved = await P.movePage(mia, page.id, { spaceId: master.id }, db);
+  assert.deepEqual([moved.spaceId, moved.parentId, moved.fromSpaceId], [master.id, null, guild.id]);
+  assert.deepEqual((await P.pages(mia, master.id, db)).pages.map(p => p.title).sort(), ['Already here', 'Guild Rework', 'Perks', 'Ranks']);
+  assert.deepEqual((await P.pages(mia, guild.id, db)).pages, []);
+  assert.equal((await P.page(mia, row.id, db)).spaceId, master.id, "a database's rows go with it");
+  assert.deepEqual((await P.trash(mia, master.id, db)).map(p => p.title), ['Old idea'], 'and so does what was in the trash');
+  assert.equal((await P.trash(mia, guild.id, db)).length, 0);
+
+  // Into a page over there, and back again.
+  const there = (await P.pages(mia, master.id, db)).pages.find(p => p.title === 'Already here');
+  assert.equal((await P.movePage(mia, sub.id, { parentId: there.id }, db)).parentId, there.id);
+  assert.equal((await P.movePage(mia, page.id, { spaceId: guild.id }, db)).spaceId, guild.id);
+  assert.equal((await P.page(mia, sub.id, db)).spaceId, master.id, 'a page moved out from under it stays where it went');
+});
+
 test('a save that started from an old version is turned away with the newer copy', async () => {
   const db = await createDb();
   const s = await P.createSpace(mia, { name: 'Updates' }, db);
